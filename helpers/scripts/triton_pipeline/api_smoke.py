@@ -153,26 +153,34 @@ def pilot_for(kernel: str) -> pathlib.PurePosixPath:
     return PILOT_FALLBACK if PILOT.name == f"{kernel}_triton.py" else PILOT
 
 
-def build_prompt(repo: pathlib.Path, kernel: str) -> list[dict[str, str]]:
+def prompt_fields(repo: pathlib.Path, kernel: str) -> dict[str, str]:
+    """USER's fields for one kernel (the API campaign arranges the same fields in another order)."""
     kdir = kernel_dir(repo, kernel)
     module = module_name(kdir)
     pilot = pilot_for(kernel)
-    user = USER.format(
+    return dict(
         module=module,
         kernel=kernel,
         kdir=kdir.relative_to(repo).as_posix(),
         authoring=(repo / AUTHORING).read_text().strip(),
-        helpers_path=HELPERS,
+        helpers_path=str(HELPERS),
         helpers=(repo / HELPERS).read_text().strip(),
-        pilot_path=pilot,
+        pilot_path=str(pilot),
         pilot=(repo / pilot).read_text().strip(),
         manifest=(kdir / f"{kernel}.yaml").read_text().strip(),
         init=(kdir / f"{kernel}.py").read_text().strip(),
         reference=(kdir / f"{module}_numpy.py").read_text().strip(),
     )
+
+
+def system_message(repo: pathlib.Path) -> str:
+    return SYSTEM.format(rules=rules((repo / AGENT).read_text()))
+
+
+def build_prompt(repo: pathlib.Path, kernel: str) -> list[dict[str, str]]:
     return [
-        {"role": "system", "content": SYSTEM.format(rules=rules((repo / AGENT).read_text()))},
-        {"role": "user", "content": user},
+        {"role": "system", "content": system_message(repo)},
+        {"role": "user", "content": USER.format(**prompt_fields(repo, kernel))},
     ]
 
 

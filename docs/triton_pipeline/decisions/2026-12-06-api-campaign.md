@@ -47,3 +47,14 @@ feedback works and where it fails, by dwarf and by bottleneck, before the pipeli
   If hotspot is typical, the campaign is about 12 GPU hours (18 if every iteration passes) and, with three workers,
   about a day of wall time, set by the LLM calls. Result: 21.15 ms at iteration 1, 20.47 ms reported (92% of the
   DRAM roof from the start); both temporal-blocking attempts failed validation.
+- **The prompt is fitted to one-shot calls** (`api_loop.RULE_EDITS`, `campaign_prompt`), leaving
+  `kernel-implementer.md` untouched: the rules lose what the model cannot do (run the tests, write a report) and
+  internal jargon, and say that a module without CuPy calls has no `Library:` line (the pilot's first attempt wrote
+  `Library: none`, which the library test refuses); iteration 1 states the goal and the number of attempts; and the
+  material every kernel shares (harness guide, helpers, example kernel) comes first, so a server that caches prompt
+  prefixes reuses about 53K of the 58K characters across kernels (4.8K before). `cached_tokens` in the logs shows
+  whether the Swiss AI platform does.
+- **Nothing expensive runs twice after a disconnect.** Each reply is saved the moment it arrives
+  (`iter<i>/call<k>.json`), the GPU job the moment it ends (`gpu.out`, `gpu.json`) and the re-measurements
+  (`report.json`, `reference.json`); commits are dated like the base, so a resumed iteration remakes the same SHA
+  and reuses its job. Only the cheap steps (commit, sync, static tests, roofline) are redone.

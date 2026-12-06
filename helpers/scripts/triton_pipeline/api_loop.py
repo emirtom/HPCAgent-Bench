@@ -29,8 +29,12 @@ beside the CPU baseline. A kernel that already has our hand-guided Triton file a
 measurement of that file, under ``api-<campaign>-ours``.
 
 Everything goes to ``<results>/<kernel>/``: ``iter<i>/`` (reply.md, kernel.py, gpu.out, roofline.txt, digest.txt,
-result.json), ``calls.jsonl`` (llm_api's log), ``commands.log`` and, at the end, ``summary.json``. An iteration's
-result.json is written last, so a run killed in the middle repeats only that iteration when it resumes.
+result.json), ``calls.jsonl`` (llm_api's log), ``commands.log``, ``log.md`` and, at the end, ``summary.json``.
+Nothing expensive is done twice after a disconnect or a kill: each reply is saved as ``iter<i>/call<k>.json`` the
+moment it arrives, the GPU job as ``gpu.out`` and ``gpu.json`` the moment it ends, and the re-measurements as
+``report.json`` and ``reference.json``; commits are dated like the base, so the same file gives the same SHA. An
+iteration's result.json is written last; a resumed run redoes only the cheap steps of an unfinished iteration (the
+commit, sync and static tests, the roofline) and reuses what was saved.
 """
 
 import contextlib
@@ -66,7 +70,12 @@ FORMAT = """## Reply format
 Reply with a line `## Hypothesis` followed by one paragraph, then the complete module in one ```python block. \
 {what} The last ```python block in your reply is saved as `{module}_triton.py`, unchanged."""
 
-FIRST = "In the paragraph, say which design you chose for this GPU and why."
+FIRST = (
+    "Your goal is the lowest harness median at preset {target} with validation passing at S and {target}. You get "
+    "{total} attempts, each one run on the RTX 5060 Ti; after each you see what we measured (medians, the hardware "
+    "roofline, the Nsight Compute digest) and can improve on your best kernel. In the paragraph, say which design you "
+    "chose for this GPU and why."
+)
 LATER = (
     "In the paragraph, name the bottleneck the measurements below show (cite the roofline row and the ncu digest) and "
     "the ONE change you make to address it."
@@ -343,9 +352,24 @@ def fmt_ms(value: object) -> str:
     return f"{value:.3f}" if isinstance(value, (int, float)) else "-"
 
 
-#: The rules (kernel-implementer.md) say batches measure S and M only; a campaign measures other sizes, so those two
-#: sentences are replaced in the system message (and the campaign refuses to start if they are no longer found).
-SIZE_RULES = (
+#: Edits to the rules (kernel-implementer.md, written for a Claude Code agent with tools and a report) for one-shot API
+#: calls; each pattern must match once, or the campaign refuses to start. The batch workflow measures S and M only and
+#: the campaign other sizes, so the size sentences are replaced; the rest drop what the model cannot do (run the
+#: tests, write a report) and internal jargon, and say how the library rule's docstring line is checked.
+RULE_EDITS = (
+    (r"\(run it on your\s+files\)", "(checked before every GPU run)"),
+    (r"\(static, run it on your\s+files\)", "(static, checked before every GPU run)"),
+    (
+        r"line in the module docstring\.",
+        "line in the module docstring. A module without CuPy library calls has no `Library:` line at all (a "
+        "`Library: none` line is refused).",
+    ),
+    (r"Measure only there;\s+never tune against.*?smoke test only\)\.", "Every measurement is made there."),
+    (
+        r", as in the supervisor's protocol\.\s+The\s+pipeline defaults to it and the ledger records the resolved "
+        r"dtype\.",
+        "; the harness measures your module that way.",
+    ),
     (
         r"For now\s+the graded sizes are presets S and M.*?not run in batches\.",
         "In this run each attempt is validated at preset S and timed and profiled at preset {target}; the reported "
@@ -359,14 +383,33 @@ SIZE_RULES = (
 
 
 def campaign_system(system: str, target: str, report: str) -> str:
-    """The system message with the batch workflow's size sentences replaced by this campaign's sizes."""
-    for pattern, text in SIZE_RULES:
-        sizes = target if target == report else f"{target} and {report}"
+    """The system message with RULE_EDITS applied for this campaign's sizes."""
+    sizes = target if target == report else f"{target} and {report}"
+    for pattern, text in RULE_EDITS:
         new, hits = re.subn(pattern, text.format(target=target, report=report, sizes=sizes), system, flags=re.S)
         if hits != 1:
-            raise ValueError(f"the rules no longer contain the size sentence /{pattern}/: update api_loop.SIZE_RULES")
+            raise ValueError(f"the rules no longer contain /{pattern}/: update api_loop.RULE_EDITS")
         system = new
     return system
+
+
+#: The user message's order (part of the prompt hash): see campaign_prompt.
+PROMPT_ORDER = "harness, helpers, example, task, manifest, initializer, reference, analysis, format"
+
+
+def campaign_prompt(tree: pathlib.Path, kernel: str) -> list[dict[str, str]]:
+    """api_smoke's prompt with the material every kernel shares first (how the harness calls a module, the helpers,
+    the example kernel) and the task and the kernel's own files after it, so a server that caches prompt prefixes can
+    reuse the system message and the shared block across kernels and iterations."""
+    sections = api_smoke.USER.split("\n\n## ")
+    if len(sections) != 7 or not sections[1].startswith("How the harness calls"):
+        raise ValueError("api_smoke.USER changed its sections: update api_loop.campaign_prompt")
+    task, shared, own = sections[0], sections[1:4], sections[4:]
+    user = "\n\n## ".join(["## " + shared[0], *shared[1:], "Your task\n\n" + task, *own])
+    return [
+        {"role": "system", "content": api_smoke.system_message(tree)},
+        {"role": "user", "content": user.format(**api_smoke.prompt_fields(tree, kernel))},
+    ]
 
 
 def build_messages(
@@ -426,7 +469,8 @@ def build_messages(
             latest=latest_text,
             history="\n".join(history),
         )
-    user += "\n\n" + FORMAT.format(what=LATER if done else FIRST, module=kernel.module)
+    first = FIRST.format(target=target, total=total)
+    user += "\n\n" + FORMAT.format(what=LATER if done else first, module=kernel.module)
     system = campaign_system(base[0]["content"], target, report)
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
@@ -501,6 +545,52 @@ class Runner:
                 ),
             )
 
+    def saved_call(
+        self, it: pathlib.Path, attempt: int, messages: list[dict[str, str]], tag: str, seed: int
+    ) -> dict[str, Any]:
+        """The reply to one call, from ``iter<i>/call<attempt>.json`` when an interrupted run already got it (no call
+        is made twice), else from the LLM, saved before anything else happens."""
+        path = it / f"call{attempt}.json"
+        if path.exists():
+            saved = dict(json.loads(path.read_text()))
+            self.timings["llm"] = self.timings.get("llm", 0.0) + float(saved["seconds"])
+            self.note(f"{self.kernel.name}: {tag}: reusing the saved reply")
+            return {**saved, "resumed": True}
+        reply = self.call(messages, tag, seed)
+        saved = {
+            "text": reply.text,
+            "prompt_tokens": reply.prompt_tokens,
+            "completion_tokens": reply.completion_tokens,
+            "reasoning_tokens": reply.reasoning_tokens,
+            "cached_tokens": reply.cached_tokens,
+            "reply_chars": len(reply.text),
+            "reasoning_chars": len(reply.reasoning),
+            "seconds": reply.seconds,
+            "finish_reason": reply.finish_reason,
+        }
+        write_json(path, saved)
+        return saved
+
+    def saved_gpu(self, it: pathlib.Path, sha: str) -> tuple[str, float]:
+        """The iteration's GPU job, from ``gpu.out`` and ``gpu.json`` when an interrupted run already ran it for this
+        SHA, else a new job, saved as soon as it ends."""
+        path = it / "gpu.json"
+        if path.exists() and (it / "gpu.out").exists():
+            saved = dict(json.loads(path.read_text()))
+            if saved.get("sha") == sha:
+                for name, seconds in saved.get("timings", {}).items():
+                    self.timings[name] = self.timings.get(name, 0.0) + seconds
+                self.note(f"{self.kernel.name}: {it.name}: reusing the saved GPU job")
+                return (it / "gpu.out").read_text(), float(saved["seconds"])
+        before = dict(self.timings)
+        out, seconds = self.gpu(sha, self.cfg.steps)
+        (it / "gpu.out").write_text(out)
+        spent = {
+            k: round(v - before.get(k, 0.0), 1) for k, v in self.timings.items() if k not in before or v != before[k]
+        }
+        write_json(path, {"sha": sha, "seconds": seconds, "timings": spent})
+        return out, seconds
+
     def commit(self, file: pathlib.Path, i: int, message: str) -> str:
         """A commit on top of the base whose only change is ``file`` at the kernel's path; no checkout is touched.
 
@@ -523,7 +613,11 @@ class Runner:
             tree = self.shell.must([*git, "write-tree"], env=env).split()[-1]
         finally:
             index.unlink(missing_ok=True)
-        sha = self.shell.must([*git, "commit-tree", tree, "-p", self.cfg.base, "-m", message]).split()[-1]
+        # Dated like the base, so the same file always gives the same commit: a resumed iteration finds the SHA its
+        # saved GPU job measured.
+        date = self.shell.must([*git, "show", "-s", "--format=%cI", self.cfg.base]).strip()
+        dated = {"GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date}
+        sha = self.shell.must([*git, "commit-tree", tree, "-p", self.cfg.base, "-m", message], env=dated).split()[-1]
         self.shell.must([*git, "update-ref", f"{self.refs}/iter{i}", sha])
         return sha
 
@@ -591,28 +685,19 @@ class Runner:
         code: str | None = None
         reply_text = ""
         for attempt in (0, 1):  # the second pass is the one free retry
-            reply = self.call(
+            reply = self.saved_call(
+                it,
+                attempt,
                 messages,
                 f"{self.kernel.name} iter{i}" + (" retry" if attempt else ""),
                 seed_for(self.kernel.name, i, attempt),
             )
-            record["calls"].append(
-                {
-                    "prompt_tokens": reply.prompt_tokens,
-                    "completion_tokens": reply.completion_tokens,
-                    "reasoning_tokens": reply.reasoning_tokens,
-                    "cached_tokens": reply.cached_tokens,
-                    "reply_chars": len(reply.text),
-                    "reasoning_chars": len(reply.reasoning),
-                    "seconds": reply.seconds,
-                    "finish_reason": reply.finish_reason,
-                }
-            )
-            reply_text = reply.text
-            (it / ("reply.md" if attempt == 0 else "reply-retry.md")).write_text(reply.text)
-            code = llm_api.last_code_block(reply.text)
+            record["calls"].append({k: v for k, v in reply.items() if k != "text"})
+            reply_text = reply["text"]
+            (it / ("reply.md" if attempt == 0 else "reply-retry.md")).write_text(reply_text)
+            code = llm_api.last_code_block(reply_text)
             if code is None:
-                truncated = reply.finish_reason == "length"
+                truncated = reply["finish_reason"] == "length"
                 record.update(outcome="no_code", error="The reply had no ```python block.", truncated=truncated)
                 retry_text = RETRY_TRUNCATED if truncated else RETRY_NO_CODE
             else:
@@ -628,14 +713,13 @@ class Runner:
                 retry_text = RETRY_STATIC.format(output=output)
             messages = [
                 *messages,
-                {"role": "assistant", "content": reply.text},
+                {"role": "assistant", "content": reply_text},
                 {"role": "user", "content": retry_text},
             ]
         record.update(sha=sha, hypothesis=hypothesis_of(reply_text), code=(code.rstrip() + "\n") if code else "")
         record.setdefault("medians", {})
         if "outcome" not in record:
-            out, seconds = self.gpu(sha, self.cfg.steps)
-            (it / "gpu.out").write_text(out)
+            out, seconds = self.saved_gpu(it, sha)
             rows = results_of(out)
             outcome, medians, error = classify(out, rows, self.cfg.target)
             record.update(outcome=outcome, medians=medians, error=error, gpu_seconds=round(seconds), results=rows)
@@ -681,12 +765,18 @@ class Runner:
         """docs/sample_sc_triton.md's measurement of one SHA (the best kernel, or our hand-guided file at the base) in a
         fresh job: ``report:<P>:<run>``, recorded in the cluster's canon.db under canon run ``run``."""
         size = self.cfg.report
+        path = self.dir / f"{label}.json"
+        if path.exists():
+            saved = dict(json.loads(path.read_text()))
+            if (saved.get("sha"), saved.get("size"), saved.get("canon_run")) == (sha, size, run):
+                self.note(f"{self.kernel.name}: reusing the saved {label} measurement")
+                return saved
         self.timings = {}
         self.sync(sha)
         out, seconds = self.gpu(sha, (f"report:{size}:{run}",))
         (self.dir / f"{label}.gpu.out").write_text(out)
         outcome, medians, error = classify(out, results_of(out), size)
-        return {
+        measured = {
             "sha": sha,
             "size": size,
             "canon_run": run,
@@ -697,6 +787,8 @@ class Runner:
             "step_seconds": step_seconds(out),
             "timings": self.take_timings(),
         }
+        write_json(path, measured)
+        return measured
 
     # -- the whole kernel ---------------------------------------------------------------------------------------
 
@@ -709,7 +801,7 @@ class Runner:
         try:
             tree = self.cfg.base_tree()
             self.kernel = describe(tree, self.name)
-            base = api_smoke.build_prompt(tree, self.kernel.name)
+            base = campaign_prompt(tree, self.kernel.name)
             done = self.done_iterations()
             for i in range(len(done) + 1, self.cfg.iterations + 1):
                 if self.stop():

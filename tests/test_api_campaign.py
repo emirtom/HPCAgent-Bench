@@ -425,6 +425,55 @@ def test_a_stopped_kernel_resumes_at_its_next_iteration(
     assert len(llm.requests) == 4
 
 
+def test_a_run_killed_mid_iteration_reuses_the_saved_reply_and_gpu_job(
+    repo: pathlib.Path,
+    tools: pathlib.Path,
+    state: pathlib.Path,
+    llm: Server,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = config(repo, tools, tmp_path, iterations=2)
+    res = tmp_path / "res" / "toy"
+    real = api_loop.Runner.roofline
+
+    def disconnect(self: Any, sha: str) -> str:  # noqa: ANN401
+        raise KeyboardInterrupt  # killed after the GPU job of iteration 1, before its result.json
+
+    monkeypatch.setattr(api_loop.Runner, "roofline", disconnect)
+    with pytest.raises(KeyboardInterrupt):
+        run(cfg)
+    assert (len(llm.requests), len(gpu_calls(state))) == (1, 1)
+    assert (res / "iter1" / "call0.json").exists() and not (res / "iter1" / "result.json").exists()
+    monkeypatch.setattr(api_loop.Runner, "roofline", real)
+    summary = run(cfg)
+    # Iteration 1 made no second call and no second job (its redone commit has the saved job's SHA): only
+    # iteration 2 and the report are new.
+    assert len(llm.requests) == 2 and len(gpu_calls(state)) == 3
+    first = json.loads((res / "iter1" / "result.json").read_text())
+    assert first["outcome"] == "ok" and first["calls"][0]["resumed"] is True
+    assert first["sha"] == json.loads((res / "iter1" / "gpu.json").read_text())["sha"]
+    assert {"llm", "gpu", "gpu_job"} <= set(first["timings"])  # the saved phases count again
+    # A run killed after the report reuses it: summary.json is written again with no new job or call.
+    (res / "summary.json").unlink()
+    assert run(cfg)["report"] == summary["report"]
+    assert len(llm.requests) == 2 and len(gpu_calls(state)) == 3
+
+
+def test_the_prompt_puts_shared_material_first_and_fits_one_shot_calls(
+    repo: pathlib.Path, tools: pathlib.Path, tmp_path: pathlib.Path
+) -> None:
+    tree = config(repo, tools, tmp_path).base_tree()
+    base = api_loop.campaign_prompt(tree, "toy")
+    user = base[1]["content"]
+    assert user.startswith("## How the harness calls a Triton module")
+    assert user.index("## Our conventions") < user.index("## Your task") < user.index("## The kernel: manifest")
+    other = api_loop.campaign_prompt(tree, "toy2")[1]["content"]
+    assert user[: user.index("## Your task")] == other[: other.index("## Your task")]
+    first = api_loop.build_messages(base, api_loop.describe(tree, "toy"), [], 5)[1]["content"]
+    assert "Your goal is the lowest harness median at preset L with validation passing at S and L. You get 5" in first
+
+
 def test_our_hand_guided_kernel_is_regenerated_and_measured_for_comparison(
     repo: pathlib.Path, tools: pathlib.Path, state: pathlib.Path, llm: Server, tmp_path: pathlib.Path
 ) -> None:

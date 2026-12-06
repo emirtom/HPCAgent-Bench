@@ -202,8 +202,11 @@ or checkout change: each attempt is a file in the campaign folder `$PIPELINE_RES
 
 - **One iteration is one cluster run** (`gpu.sh -t 10 <slot> <sha> <kernel> S preset:L ncu:L ncu-full:L`): validated
   at S, timed and profiled at L, the size the course reports (`docs/sample_sc_triton.md`); `--target` changes it. The
-  system message says so in place of the rules' "S and M only" sentences (`api_loop.SIZE_RULES`). Every
-  call is a one-shot call with api_smoke's prompt. From iteration 2 on, the prompt also carries the best kernel so
+  system message says so in place of the rules' "S and M only" sentences (`api_loop.RULE_EDITS`, which also drops
+  what a one-shot call cannot do and says how the `Library:` docstring line is checked). Every call is a one-shot
+  call with api_smoke's prompt, its shared part first (harness guide, helpers, example kernel), then the task and the
+  kernel's files, so a server that caches prompt prefixes reuses about 53K of its 58K characters across kernels;
+  iteration 1 states the goal and the number of attempts. From iteration 2 on, the prompt also carries the best kernel so
   far with its medians, its `roofline.py report --sha` row and its ncu digest; the latest attempt if it was not the
   best, with its error log if it failed; and a table of every attempt (hypothesis, outcome, medians). The reply is a
   `## Hypothesis` paragraph and the module.

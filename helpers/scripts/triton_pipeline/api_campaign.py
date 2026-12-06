@@ -234,7 +234,8 @@ def read_kernels(folder: pathlib.Path) -> list[str]:
 def prompt_hash() -> str:
     text = "".join(
         (api_smoke.SYSTEM, api_smoke.USER, api_loop.FORMAT, api_loop.FIRST, api_loop.LATER, api_loop.ANALYSIS)
-        + tuple(text for _, text in api_loop.SIZE_RULES)
+        + tuple(pattern + text for pattern, text in api_loop.RULE_EDITS)
+        + (api_loop.PROMPT_ORDER,)
     )
     return hashlib.sha256(text.encode()).hexdigest()[:12]
 
