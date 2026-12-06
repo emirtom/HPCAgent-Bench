@@ -115,6 +115,8 @@ through `gpu.sh` from a copy in `$PIPELINE_ROOT/pipeline/tools/`. After changing
 | `peaks.py`, `bw.py` | cluster | measure the compute, L2 and DRAM ceilings in `gpu.json` |
 | `pull_results.sh [dest]` | local | copies the ledgers and the Euler results off scratch, which has no backups |
 | `euler_cpu_baseline.sbatch` | Euler | Numba CPU baseline for the L report |
+| `llm_api.py`, `providers.toml` | local | the LLM provider layer: one chat call to any OpenAI-compatible provider and model, logged (see below) |
+| `api_smoke.py` | local | smoke test of the API path: one LLM call writes one kernel, then sync, static tests and gpu.sh (see below) |
 
 Steps for `gpu.sh`:
 
@@ -147,6 +149,42 @@ Batches measure S and M only. The reported comparison is at preset L, following 
 `examples/sc_triton/gpu_triton.sbatch` records the Triton kernels on the 5060 Ti. Both write into one `canon.db`
 from the same commit. The GPU script still has to be adapted to the student cluster (the GPU request, the seal and
 the child clock).
+
+## The LLM provider layer
+
+`llm_api.py` is the one place the pipeline talks to an LLM through an API. It sends messages to any
+OpenAI-compatible provider and model and returns the reply. Prompts, tools, cluster steps and keep decisions stay in
+the pipeline. Providers are in `providers.toml`: `swissai` (default, the Swiss AI research platform; key from
+https://serving.swissai.svc.cscs.ch in `SWISSAI_RESEARCH_API_KEY`), `openai` and `anthropic`, or any other endpoint
+by base URL. Every call can be logged as one JSON line (time, tag, provider, model, the model the server reports,
+sampling, messages, reply, finish reason, tokens, seconds), so each result can be traced to the exact call. Standard
+library only: run it without the project environment (the lockfile is Linux-only). The key comes from the exported variable, or else from
+`keys.env` next to `llm_api.py` (git-ignored; copy `keys.env.example`), so it need not be exported in every shell.
+
+```python
+import sys; sys.path.insert(0, "helpers/scripts/triton_pipeline")
+import llm_api
+llm = llm_api.connect(model="CSCS-Inference/zai-org/GLM-5.3", log="calls.jsonl")   # provider: swissai by default
+reply = llm.complete([{"role": "user", "content": prompt}], temperature=0.7, seed=1, max_tokens=32000, tag="hotspot r1")
+code = llm_api.last_code_block(reply.text)        # None if the reply has no ```python block
+```
+
+```bash
+uv run --no-project --python 3.12 $T/llm_api.py providers               # which providers have a key set
+uv run --no-project --python 3.12 $T/llm_api.py models                  # the models your key can use
+uv run --no-project --python 3.12 $T/llm_api.py check --model <id>      # does the model answer with a usable code block?
+```
+
+`api_smoke.py` tests the whole path once, end to end: one call writes `<kernel>_triton.py` for an open kernel in a
+new worktree (branch `triton-<batch>` from `origin/main`), commits it, and runs `sync.sh`, the two static tests in the
+cluster checkout, and `gpu.sh <batch> <sha> <kernel> S preset:M`, all unchanged. The model gets the kernel rules from
+`.claude/agents/kernel-implementer.md`, `docs/triton_authoring.md`, the Triton helpers, our laplacian pilot and the
+kernel's manifest, initializer and NumPy reference, and no tools. There is no retry and no tuning: it checks the
+plumbing, not the model. Exit 0 means every harness step validated, 1 the kernel failed, 2 the call or a tool failed.
+
+```bash
+uv run --no-project --python 3.12 $T/api_smoke.py --model CSCS-Inference/zai-org/GLM-5.3 --kernel atax
+```
 
 ## Known limits
 
