@@ -540,6 +540,7 @@ FILE_ROOT_ALLOW = {
     "containers/images/verify_image.py": "runs inside an image, where hpcagent_bench may be absent",
     "tests/test_check_repo_rules.py": "synthetic offenders for this rule",
     "tests/test_api_campaign.py": "tests standard-library tools that run without the package (Linux-only lockfile)",
+    "tests/test_campaign_db.py": "tests standard-library tools that run without the package (Linux-only lockfile)",
     "tests/test_api_smoke.py": "tests standard-library tools that run without the package (Linux-only lockfile)",
     "tests/test_llm_api.py": "tests standard-library tools that run without the package (Linux-only lockfile)",
 }

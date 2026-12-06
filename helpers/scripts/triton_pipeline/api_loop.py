@@ -137,6 +137,8 @@ class Config:
     infra_retries: int = 3
     retry_wait_s: float = 60.0
     tree: pathlib.Path | None = None  # an export of ``base`` for the prompt's files; api_campaign.py makes it
+    runner: str = ""  # who runs it and the tools' commit, recorded in every iteration (several people share a campaign)
+    tools_sha: str = ""
 
     def base_tree(self) -> pathlib.Path:
         if self.tree is None:
@@ -486,8 +488,10 @@ class Runner:
         *,
         stop: Callable[[], bool] = lambda: False,
         note: Callable[[str], None] = lambda _: None,
+        saved: Callable[[], None] = lambda: None,
     ) -> None:
         self.cfg = cfg
+        self.saved = saved  # called after each iteration or measurement is written (the database upload)
         self.slot = slot
         self.stop = stop
         self.note = note
@@ -679,6 +683,7 @@ class Runner:
         it.mkdir(parents=True, exist_ok=True)
         messages = build_messages(base, self.kernel, done, self.cfg.iterations, self.cfg.target, self.cfg.report)
         record: dict[str, Any] = {"iteration": i, "kernel": self.kernel.name, "started": now(), "calls": []}
+        record.update({k: v for k, v in (("runner", self.cfg.runner), ("tools_sha", self.cfg.tools_sha)) if v})
         wall = time.monotonic()
         self.timings = {}
         sha = ""
@@ -742,6 +747,7 @@ class Runner:
         record["finished"] = now()
         write_json(it / "result.json", record)
         write_log(self.dir, self.kernel.name, self.kernel.dwarf, vars(self.cfg), [*done, record])
+        self.saved()
         self.note(
             f"{self.kernel.name}: iter{i} {record['outcome']}"
             + (
@@ -788,6 +794,7 @@ class Runner:
             "timings": self.take_timings(),
         }
         write_json(path, measured)
+        self.saved()
         return measured
 
     # -- the whole kernel ---------------------------------------------------------------------------------------
@@ -998,6 +1005,7 @@ def run_kernel(
     *,
     stop: Callable[[], bool] = lambda: False,
     note: Callable[[str], None] = lambda _: None,
+    saved: Callable[[], None] = lambda: None,
 ) -> dict[str, Any] | None:
     """One kernel's whole campaign in one worker's slot; see the module docstring."""
-    return Runner(cfg, kernel, slot, stop=stop, note=note).run()
+    return Runner(cfg, kernel, slot, stop=stop, note=note, saved=saved).run()

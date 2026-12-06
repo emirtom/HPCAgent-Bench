@@ -58,3 +58,13 @@ feedback works and where it fails, by dwarf and by bottleneck, before the pipeli
   (`iter<i>/call<k>.json`), the GPU job the moment it ends (`gpu.out`, `gpu.json`) and the re-measurements
   (`report.json`, `reference.json`); commits are dated like the base, so a resumed iteration remakes the same SHA
   and reuses its job. Only the cheap steps (commit, sync, static tests, roofline) are redone.
+- **Every result also goes to a shared PostgreSQL database** (`campaign_db.py`, `run --db`; Neon in practice), and
+  the database hands out the kernels. Why: the analysis should be possible by SQL alone, across campaigns and
+  people, and teammates can add their own cluster accounts (each has its own 200 GPU hours and job limit) without
+  splitting the kernel list by hand. The campaign folder stays the record a run resumes from; uploads are idempotent
+  and best effort, so an outage of the database costs no work, while claims are not: no kernel runs unclaimed, so no
+  kernel runs twice. Settings and prompt hash must match across runners. Prompt texts and reasoning are uploaded only
+  with `--db-texts` (the prompts quote the canary-marked NumPy references and the database is a third-party
+  service); by default a call keeps its reply and the hashes of its prompt parts. A released kernel restarts from
+  iteration 1 elsewhere: taking over another runner's iterations would need their commits, which stay in that
+  runner's repository.

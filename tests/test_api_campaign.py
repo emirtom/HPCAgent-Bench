@@ -41,6 +41,7 @@ def load(name: str) -> types.ModuleType:
 load("llm_api")
 api_smoke = load("api_smoke")
 api_loop = load("api_loop")
+campaign_db = load("campaign_db")
 api_campaign = load("api_campaign")
 
 CODE = "import triton\n\n\ndef kernel(a, out):\n    pass\n"
@@ -77,7 +78,9 @@ def row(preset, status="SUCCESS", median=None):
                                   "dtype": "float32", "status": status, "median_ms": median, "reason": ""}))
 print(f"job start: {int(time.time())}")
 print("== revision check")
+print("host: node01  gpu: NVIDIA GeForce RTX 5060 Ti, 615.71.09, 12.0  CUDA_VISIBLE_DEVICES=0")
 print("REVISION CHECK OK")
+print("torch 2.14.1+cu132 cuda 13.2 triton 3.8.0")
 if steps[0].startswith("report:"):
     _, label, run = steps[0].split(":")
     print(f"== step {steps[0]}")
@@ -740,3 +743,203 @@ def test_three_infrastructure_stops_in_a_row_pause_the_campaign(
     log = (folder / "campaign.log").read_text()
     assert "pausing: 3 kernels in a row" in log
     assert len(list(folder.glob("*/state.json"))) == 3  # the fourth kernel was never started
+
+
+# -- the shared database (campaign_db.py) without a database --------------------------------------------------------
+
+
+def test_rows_of_a_kernel_folder_hold_every_number_and_repeat_unchanged(
+    repo: pathlib.Path, tools: pathlib.Path, state: pathlib.Path, llm: Server, tmp_path: pathlib.Path
+) -> None:
+    plan(state, toy=["ok 2.0", "val", "ok 1.0", "ok 1.5", "timeout", "ok 1.1"])
+    cfg = config(repo, tools, tmp_path, runner="ana", tools_sha="abc")
+    run(cfg)
+    settings = {"campaign": "c1", "target": "L", "tools_sha": "old"}
+    rows = campaign_db.rows_of(cfg.results / "toy", settings, runner="me", dwarf="structured_grids")
+    assert rows == campaign_db.rows_of(cfg.results / "toy", settings, runner="me", dwarf="structured_grids")
+    its = rows["iterations"]
+    assert [r["outcome"] for r in its] == ["ok", "validation_failed", "ok", "ok", "timeout"]
+    first = its[0]
+    assert (first["target_ms"], first["s_ms"], first["roof_pct"], first["bound"]) == (2.0, 1.0, 61.0, "DRAM")
+    assert (first["host"], first["gpu"], first["torch"], first["triton"]) == (
+        "node01",
+        "NVIDIA GeForce RTX 5060 Ti",
+        "2.14.1+cu132",
+        "3.8.0",
+    )
+    assert (first["runner"], first["tools_sha"], first["gflop"], first["launch_count"]) == ("ana", "abc", 1.0, 1)
+    assert first["code"] and first["raw"]["iteration"] == 1 and first["llm_s"] is not None
+    assert [(r["iteration"], r["name"], r["dram_pct"]) for r in rows["launches"]][0] == (1, "toy_kernel", 61.234)
+    assert len(rows["launches"]) == 3  # one per profiled iteration (the ok ones)
+    calls = rows["calls"]
+    assert len(calls) == 5 and calls[0]["reply"] == GOOD and calls[0]["reasoning_tokens"] == 20
+    assert calls[0]["system_hash"] and calls[0]["shared_hash"] and calls[0]["shared_hash"] == calls[1]["shared_hash"]
+    assert calls[0]["rest_hash"] != calls[1]["rest_hash"] and calls[0]["reasoning"] is None
+    assert rows["prompt_texts"] == []  # texts only on request
+    texts = campaign_db.rows_of(cfg.results / "toy", settings, runner="me", texts=True)["prompt_texts"]
+    assert {t["hash"] for t in texts} >= {calls[0]["system_hash"], calls[0]["shared_hash"]}
+    assert [(m["label"], m["ms"], m["size"]) for m in rows["measurements"]] == [("report", 1.1, "L")]
+    kernel = rows["kernels"][0]
+    assert (kernel["status"], kernel["best_ms"], kernel["dwarf"], kernel["runner"]) == (
+        "done",
+        1.0,
+        "structured_grids",
+        "me",
+    )
+
+
+def test_secrets_never_leave_in_error_text() -> None:
+    text = 'connection to server at "ep-cool-1.eu-central-1.aws.neon.tech" (1.2.3.4) failed: postgresql://u:pw@h/db'
+    clean = campaign_db.scrub(text)
+    assert "neon.tech" not in clean and "pw@" not in clean and "<database>" in clean
+
+
+class FakeDatabase(campaign_db.Database):
+    """campaign_db.Database with its tables in a dict shared by every instance (one per person)."""
+
+    tables: dict[str, Any] = {}
+
+    def __init__(self, url: str, **kw: Any) -> None:  # noqa: ANN401
+        super().__init__(url, **kw)
+        self.down = False
+
+    def recorded(self, campaign: str) -> Any:  # noqa: ANN401
+        kernels = sorted(self.tables["kernels"].values(), key=lambda k: k["position"])
+        return self.tables["campaigns"].get(campaign), [(k["dwarf"], k["kernel"]) for k in kernels]
+
+    def join(self, settings: Any, kernels: Any) -> Any:  # noqa: ANN401
+        known = self.tables["campaigns"].setdefault(settings["campaign"], dict(settings))
+        diff = [k for k in campaign_db.SHARED_SETTINGS if known.get(k) != settings.get(k)]
+        if diff:
+            raise campaign_db.DatabaseError(f"other settings: {diff}")
+        for n, (dwarf, kernel) in enumerate(kernels):
+            held = self.tables["held"].get(kernel)
+            self.tables["kernels"].setdefault(
+                kernel,
+                {
+                    "kernel": kernel,
+                    "dwarf": dwarf,
+                    "position": n,
+                    "status": "claimed" if held else "pending",
+                    "runner": held,
+                },
+            )
+        return known
+
+    def claim(self, campaign: str, busy: Any = ()) -> Any:  # noqa: ANN401
+        if self.tables.get("claims_down"):
+            raise campaign_db.DatabaseError("server closed the connection")
+        free = [
+            k
+            for k in self.tables["kernels"].values()
+            if k["kernel"] not in busy
+            and (k["status"] == "pending" or (k["status"] in ("claimed", "infra_error") and k["runner"] == self.runner))
+        ]
+        free.sort(key=lambda k: (k["status"] == "pending", k["position"]))
+        if not free:
+            return None
+        free[0].update(status="claimed", runner=self.runner)
+        return free[0]["kernel"]
+
+    def release(self, campaign: str) -> Any:  # noqa: ANN401
+        mine = [k for k in self.tables["kernels"].values() if k["runner"] == self.runner and k["status"] != "done"]
+        for k in mine:
+            k.update(status="pending", runner=None)
+        return sorted(k["kernel"] for k in mine)
+
+    def progress(self, campaign: str) -> Any:  # noqa: ANN401
+        counts: dict[str, int] = {}
+        for k in self.tables["kernels"].values():
+            counts[k["status"]] = counts.get(k["status"], 0) + 1
+        return counts
+
+    def upload(self, kdir: pathlib.Path, settings: Any, dwarf: str = "", *, backfill: bool = False) -> bool:  # noqa: ANN401
+        if self.tables.get("uploads_down"):
+            raise campaign_db.DatabaseError("could not connect to postgresql://u:pw@ep-x.neon.tech/db")
+        rows = campaign_db.rows_of(kdir, settings, runner=self.runner, dwarf=dwarf, texts=self.texts)
+        self.tables["kernels"][kdir.name].update(status=rows["kernels"][0]["status"], runner=self.runner)
+        for r in rows["iterations"]:
+            self.tables["iterations"][(r["kernel"], r["iteration"])] = r
+        return True
+
+
+@pytest.fixture
+def shared(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    tables: dict[str, Any] = {"campaigns": {}, "kernels": {}, "iterations": {}, "held": {}}
+    monkeypatch.setattr(FakeDatabase, "tables", tables)
+    monkeypatch.setattr(api_campaign.campaign_db, "Database", FakeDatabase)
+    monkeypatch.setattr(api_campaign.campaign_db, "database_url", lambda environ=None: "postgresql://u:pw@h/db")
+    monkeypatch.setattr(api_campaign, "CLAIM_WAITS", (0.0, 0.0))
+    return tables
+
+
+def test_two_people_share_one_campaign_through_the_database_and_run_each_kernel_once(
+    repo: pathlib.Path,
+    tools: pathlib.Path,
+    state: pathlib.Path,
+    llm: Server,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    shared: dict[str, Any],
+) -> None:
+    assert campaign(repo, tools, tmp_path, "select") == 0
+    shared["held"]["toy2"] = "carol"  # someone else is on toy2
+    monkeypatch.setenv("CAMPAIGN_RUNNER", "ana")
+    assert campaign(repo, tools, tmp_path, "run", "--db", "--iterations", "1", "--model", "m/x") == 3
+    ana = tmp_path / "results" / "api-campaign" / "c1"
+    assert not (ana / "toy2").exists()
+    assert {k: v["status"] for k, v in shared["kernels"].items()} == {
+        "ours": "done",
+        "toy": "done",
+        "toy2": "claimed",
+        "toy3": "done",
+    }
+    assert shared["iterations"][("toy", 1)]["runner"] == "ana"
+    monkeypatch.setenv("CAMPAIGN_RUNNER", "carol")
+    capsys.readouterr()
+    assert campaign(repo, tools, tmp_path, "release") == 0
+    assert "released 1 kernels of carol: toy2" in capsys.readouterr().out
+    monkeypatch.setenv("CAMPAIGN_RUNNER", "bo")
+    bo = tmp_path / "bo"
+    base = ["--results", str(bo), "--model", "m/x"]
+    assert campaign(repo, tools, tmp_path, "run", "--db", "--iterations", "2", *base) == 2  # one setting each
+    assert campaign(repo, tools, tmp_path, "run", "--db", "--iterations", "1", *base) == 0
+    folder = bo / "c1"
+    assert api_campaign.read_kernels(folder) == ["ours", "toy", "toy2", "toy3"]  # taken from the database
+    assert (folder / "toy2" / "summary.json").exists() and not (folder / "toy").exists()
+    assert shared["kernels"]["toy2"]["status"] == "done" and shared["iterations"][("toy2", 1)]["runner"] == "bo"
+    monkeypatch.setattr(api_campaign, "prompt_hash", lambda: "another")
+    assert campaign(repo, tools, tmp_path, "run", "--db", "--iterations", "1", *base) == 2
+
+
+def test_database_outages_never_stop_the_work_and_no_kernel_runs_unclaimed(
+    repo: pathlib.Path,
+    tools: pathlib.Path,
+    state: pathlib.Path,
+    llm: Server,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    shared: dict[str, Any],
+) -> None:
+    assert campaign(repo, tools, tmp_path, "select") == 0
+    shared["uploads_down"] = True
+    assert campaign(repo, tools, tmp_path, "run", "--db", "--iterations", "1", "--workers", "1", "--model", "m/x") == 3
+    folder = tmp_path / "results" / "api-campaign" / "c1"
+    assert all((folder / k / "summary.json").exists() for k in ("ours", "toy", "toy2", "toy3"))
+    log = (folder / "campaign.log").read_text()
+    assert "database upload failed" in log and "neon.tech" not in log and "pw@" not in log
+    assert shared["iterations"] == {}
+    shared["uploads_down"] = False  # the next run catches up without running anything again
+    jobs = len(gpu_calls(state))
+    assert campaign(repo, tools, tmp_path, "run", "--db", "--iterations", "1", "--model", "m/x") == 0
+    assert len(gpu_calls(state)) == jobs and len(shared["iterations"]) == 4
+    shared["kernels"].clear()
+    shared["claims_down"] = True
+    other = ["--results", str(tmp_path / "other"), "--model", "m/x", "--iterations", "1"]
+    (tmp_path / "other" / "c1").mkdir(parents=True)
+    (tmp_path / "other" / "c1" / "kernels.txt").write_text("structured_grids toy open\n")
+    shared["campaigns"].clear()
+    assert campaign(repo, tools, tmp_path, "run", "--db", *other) == 3
+    assert not (tmp_path / "other" / "c1" / "toy").exists()
+    assert "no claim after several tries" in (tmp_path / "other" / "c1" / "campaign.log").read_text()

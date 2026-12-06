@@ -276,6 +276,57 @@ uv run --no-project --python 3.12 $T/api_campaign.py summarize --campaign c1
 A full campaign is about 650 GPU jobs and, at 15 to 20 minutes per iteration, about three days with three workers:
 run it in a terminal that stays open (`caffeinate -i` on a Mac); a stop costs at most the iterations in flight.
 
+### The shared database
+
+`campaign_db.py` puts every result into a PostgreSQL database (Neon or any Postgres), for analysis by SQL and so
+that several people can run one campaign from their own machines and cluster accounts. Put the connection string in
+`keys.env` as `CAMPAIGN_DATABASE_URL=...` (git-ignored, mode 600; an exported variable wins). It is never passed on a
+command line, written to a log or recorded in campaign.json, and error messages are scrubbed of it. `uv run` installs
+the driver (psycopg) from `api_campaign.py`'s inline script metadata; nothing else needs it.
+
+- **The campaign folder stays the record**, and a run resumes from it as before. An upload sends everything one
+  kernel's folder holds, as upserts on natural keys, so repeating it changes nothing: `run --db` uploads after each
+  iteration and measurement and at the end of each kernel; `db-sync` uploads a whole folder (after an outage, or an
+  older campaign such as `trial1`). A failed upload is noted in campaign.log and never stops the run; uploads pause
+  five minutes and the next one catches up, as does the next `run --db` at its start.
+- **The database decides who runs what.** With `--db`, a worker runs a kernel only after claiming it in the
+  database (`FOR UPDATE SKIP LOCKED`, so two people never get the same kernel); a restarted run gets its own
+  unfinished kernels back first. If the database refuses claims three times (15 s, 60 s, 300 s apart) the worker
+  stops rather than run unclaimed. `release` gives your unfinished kernels back to the queue; they start again from
+  iteration 1 on the next machine, since the commits an iteration was measured at live in your repository.
+- **Joining someone's campaign.** The first `run --db` records the settings and the kernel list. Anyone else runs
+  `run --db --campaign <name>` with the same settings (model, provider, effort, budget, iterations, steps, sizes,
+  base) from the same tools commit: kernels.txt and campaign.json are written from the database, and other settings
+  or a different prompt (`prompt_hash`) are refused. Each person needs their own cluster account, `site.env`, an API
+  key and `deploy_tools.sh` once; the GPU-hour budget and job limit are per account, so each joining person adds
+  their own.
+- **Tables** (schema `campaign`, or `CAMPAIGN_DB_SCHEMA`): `campaigns` (settings), `kernels` (queue status, who and
+  where, and the kernel's summary), `iterations` (one row per iteration: outcome as the current classifier reads the
+  saved job and as recorded, medians, bound and % of roof, seconds per phase, ncu totals, hypothesis, code, error,
+  roofline and digest, the GPU host and torch/CUDA/Triton versions, runner and tools commit, and the whole
+  result.json as `raw`), `calls` (tokens, seconds, finish reason, the reply, and hashes of the prompt's system,
+  shared and kernel parts), `launches` (each profiled GPU launch), `measurements` (the report and reference runs)
+  and `prompt_texts`. Views `iteration_results` and `kernel_results` give one row per iteration and per kernel with
+  token and time totals and the speedups. Prompt texts and the models' reasoning are stored only with `--db-texts`:
+  the prompts quote the NumPy references, which carry canary lines, and reasoning is most of the volume.
+
+```bash
+uv run --no-project --python 3.12 $T/api_campaign.py run --db --campaign c1 --model <id> ...   # first person or anyone joining
+uv run --no-project --python 3.12 $T/api_campaign.py db-sync --campaign trial1                  # backfill a folder
+uv run --no-project --python 3.12 $T/api_campaign.py release --campaign c1                      # hand your kernels back
+```
+
+```sql
+SELECT dwarf, count(*) FILTER (WHERE outcome = 'ok') * 1.0 / count(*) AS ok_rate, avg(roof_pct) AS roof
+FROM campaign.iteration_results WHERE campaign = 'c1' GROUP BY dwarf ORDER BY ok_rate;
+SELECT kernel, outcomes, best_ms, report_ms, speedup_report_vs_reference FROM campaign.kernel_results;
+```
+
+The tests run against a real database in a throwaway schema when `CAMPAIGN_DATABASE_URL` is set (they skip
+otherwise; any Postgres works, for example a local `postgres:17` container):
+`uv run --no-project --python 3.12 --with pytest --with 'psycopg[binary]' python -m pytest -q -p no:cacheprovider --noconftest tests/test_campaign_db.py`.
+A new column needs an `ALTER TABLE` on an existing database (the tables are made with `CREATE TABLE IF NOT EXISTS`).
+
 ## Known limits
 
 - The student cluster has no OpenBLAS, so kernels whose CPU reference calls `cblas_*` cannot be validated there yet.

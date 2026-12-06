@@ -1,5 +1,9 @@
 # Copyright 2026 ETH Zurich and the HPCAgent-Bench authors.
 # SPDX-License-Identifier: GPL-3.0-or-later
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["psycopg[binary]>=3.2"]  # only --db, db-sync and release use it (campaign_db.py)
+# ///
 """The API campaign: ``api_loop.py``'s five iterations for every kernel the student cluster can run, a few at a time.
 
 Run LOCALLY from the main checkout (it needs site.env and an API key, as api_smoke.py does)::
@@ -9,6 +13,8 @@ Run LOCALLY from the main checkout (it needs site.env and an API key, as api_smo
     uv run --no-project --python 3.12 $T/api_campaign.py run     --campaign c1 --model <id> [--workers 3]
     uv run --no-project --python 3.12 $T/api_campaign.py status  --campaign c1
     uv run --no-project --python 3.12 $T/api_campaign.py summarize --campaign c1  # writes summary.csv
+    uv run --no-project --python 3.12 $T/api_campaign.py db-sync --campaign c1    # uploads the folder to the database
+    uv run --no-project --python 3.12 $T/api_campaign.py release --campaign c1    # frees your unfinished kernels
 
 The campaign folder is ``$PIPELINE_RESULTS/api-campaign/<campaign>`` (``--results`` to change). ``select`` takes
 every kernel without our Triton file and every kernel with one (regenerated from scratch for comparison), drops those
@@ -24,6 +30,12 @@ meanwhile makes gpu.sh wait while the submit limit is reached. Touch
 Nothing is pushed or merged, and no checkout, branch or worktree is made: each attempt is a file in the campaign
 folder, and the commit the cluster measures it at is pinned by the ref ``refs/campaign/<campaign>/<kernel>/iter<i>``.
 The prompt's files come from ``base-tree/``, an export of the base commit made once per campaign.
+
+With ``--db`` the campaign is shared through a PostgreSQL database (campaign_db.py; ``CAMPAIGN_DATABASE_URL`` in
+keys.env): every iteration is uploaded as it is written, and kernels come from the database's queue instead of
+kernels.txt, so several people run one campaign from their own machines and accounts, each kernel once. The first
+``run --db`` records the campaign's settings and kernels there; anyone else's ``run --db --campaign <name>`` takes
+them from the database (kernels.txt and campaign.json are written from it) and refuses other settings or prompts.
 """
 
 import argparse
@@ -41,12 +53,13 @@ import signal
 import subprocess
 import sys
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 # Sibling tools: this folder is on sys.path when they run as scripts (tests load them into sys.modules).
 import api_loop
 import api_smoke
+import campaign_db
 
 HERE = pathlib.Path(__file__).resolve().parent
 
@@ -136,6 +149,8 @@ ITERATION_COLUMNS = (
 #: The student cluster's QOS (``sacctmgr show qos etomrukcu-dphpc``, 2026-12-06): 1 running and 3 submitted jobs per
 #: user (MaxSubmitJobsPU=3, DenyOnLimit). Each worker has at most one job, so more than 3 workers only wait in gpu.sh.
 MAX_WORKERS = 3
+#: Seconds between tries when the database refuses a claim; after the last a worker stops.
+CLAIM_WAITS = (15.0, 60.0, 300.0)
 #: Kernels in a row that stop on an infrastructure error before the campaign pauses (an outage, not a kernel).
 INFRA_PAUSE = 3
 
@@ -283,6 +298,7 @@ class Board:
         line = f"{datetime.datetime.now():%m-%d %H:%M:%S} {text}"
         with self.lock:
             print(line, flush=True)
+            self.log.parent.mkdir(parents=True, exist_ok=True)
             with self.log.open("a") as f:
                 f.write(line + "\n")
 
@@ -304,11 +320,46 @@ def export_base(repo: pathlib.Path, base: str, folder: pathlib.Path) -> pathlib.
     return tree
 
 
+def open_database(args: argparse.Namespace, note: Callable[[str], None] = print) -> campaign_db.Database | None:
+    url = campaign_db.database_url()
+    if not url:
+        print(f"no database: put {campaign_db.URL_VAR}=<connection string> in keys.env (mode 600)", file=sys.stderr)
+        return None
+    return campaign_db.Database(url, texts=args.db_texts, note=note)
+
+
+def adopt_campaign(db: campaign_db.Database, campaign: str, folder: pathlib.Path) -> None:
+    """A campaign someone else started: write its kernels.txt and campaign.json from the database."""
+    recorded, kernels = db.recorded(campaign)
+    if recorded is None:
+        return
+    folder.mkdir(parents=True, exist_ok=True)
+    if not (folder / "kernels.txt").exists() and kernels:
+        (folder / "kernels.txt").write_text("".join(f"{d or '-'} {k}\n" for d, k in kernels))
+    if not (folder / "campaign.json").exists():
+        api_loop.write_json(folder / "campaign.json", recorded)
+
+
+def dwarfs_of(folder: pathlib.Path) -> dict[str, str]:
+    lines = (folder / "kernels.txt").read_text().splitlines()
+    return {line.split()[1]: line.split()[0] for line in lines if line.strip() and not line.startswith("#")}
+
+
 def cmd_run(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path, folder: pathlib.Path) -> int:
-    kernels = read_kernels(folder)
     if not (args.model or os.environ.get("PIPELINE_AGENT_MODEL")):
         print("name a model: --model or PIPELINE_AGENT_MODEL (`llm_api.py models` lists them)", file=sys.stderr)
         return 2
+    board = Board(folder / "campaign.log")
+    db = open_database(args, board.note) if args.db else None
+    if args.db:
+        if db is None:
+            return 2
+        try:
+            adopt_campaign(db, args.campaign, folder)
+        except campaign_db.DatabaseError as e:
+            print(f"database: {e}", file=sys.stderr)
+            return 2
+    kernels = read_kernels(folder)
     record = folder / "campaign.json"
     known = json.loads(record.read_text()) if record.exists() else None
     wanted = settings(args, repo, known["base"] if known else None)
@@ -331,7 +382,22 @@ def cmd_run(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path, f
             tools_sha=tools_sha.stdout.strip(),
             seed_policy="sha256(kernel:iteration:retry) % 2**31",
         )
+    if db is not None and wanted.get("prompt_hash") != prompt_hash():
+        print(
+            f"these tools build another prompt than campaign {args.campaign}'s (prompt hash {prompt_hash()}, the "
+            f"campaign's {wanted.get('prompt_hash')}): run from its tools commit {wanted.get('tools_sha', '?')[:12]}",
+            file=sys.stderr,
+        )
+        return 2
     api_loop.write_json(record, wanted)
+    dwarfs = dwarfs_of(folder)
+    if db is not None:
+        try:
+            db.join(wanted, [(dwarfs.get(k, ""), k) for k in kernels])
+        except campaign_db.DatabaseError as e:
+            print(f"database: {e}", file=sys.stderr)
+            return 2
+    head = subprocess.run(["git", "-C", str(HERE), "rev-parse", "HEAD"], capture_output=True, text=True)
     cfg = api_loop.Config(
         campaign=args.campaign,
         repo=repo,
@@ -349,6 +415,8 @@ def cmd_run(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path, f
         target=wanted.get("target", api_loop.TARGET),
         report=wanted.get("report", api_loop.REPORT),
         retry_wait_s=args.retry_wait,
+        runner=campaign_db.runner_label(),
+        tools_sha=head.stdout.strip(),
     )
     try:
         cfg.tree = export_base(repo, cfg.base, folder)
@@ -360,7 +428,6 @@ def cmd_run(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path, f
         print(f"preflight: {missing}", file=sys.stderr)
         return 2
     pending = [k for k in kernels if not (folder / k / "summary.json").exists()]
-    board = Board(folder / "campaign.log")
     infra_in_a_row = [0]
     infra_lock = threading.Lock()
     stop_file = folder / "STOP"
@@ -381,22 +448,58 @@ def cmd_run(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path, f
     work: queue.Queue[str] = queue.Queue()
     for k in pending:
         work.put(k)
-    board.note(f"campaign {args.campaign}: {len(pending)} of {len(kernels)} kernels to run, {args.workers} workers")
+    tried: set[str] = set()  # with the database: each kernel at most once per run, as from the local queue
+    tried_lock = threading.Lock()
+    where = "from the database's queue" if db is not None else "to run"
+    board.note(f"campaign {args.campaign}: {len(pending)} of {len(kernels)} kernels {where}, {args.workers} workers")
+
+    def upload(kernel: str) -> None:
+        if db is not None:
+            db.upload_quietly(folder / kernel, wanted, dwarfs.get(kernel, ""))
+
+    if db is not None:  # catch up on uploads an earlier run could not make
+        for kernel in kernels:
+            if any((folder / kernel).glob("iter*/result.json")):
+                upload(kernel)
+
+    def next_kernel() -> str | None:
+        if db is None:
+            try:
+                return work.get_nowait()
+            except queue.Empty:
+                return None
+        for wait in CLAIM_WAITS:  # never run a kernel without its claim: on errors wait, then give up
+            try:
+                with tried_lock:
+                    done = {k for k in kernels if (folder / k / "summary.json").exists()}
+                    kernel = db.claim(args.campaign, sorted(tried | done))
+                    if kernel is not None:
+                        tried.add(kernel)
+                return kernel
+            except campaign_db.DatabaseError as e:
+                board.note(f"database: no claim ({e}); trying again in {wait:.0f} s")
+                if stopping.wait(wait):
+                    return None
+        board.note("database: no claim after several tries; this worker stops (rerun `run --db` to resume)")
+        return None
 
     def worker(k: int) -> None:
         slot = f"{args.campaign}-w{k}"
         while not stop():
-            try:
-                kernel = work.get_nowait()
-            except queue.Empty:
+            kernel = next_kernel()
+            if kernel is None:
                 return
             board.note(f"{kernel}: start in {slot}")
             try:
-                summary = api_loop.run_kernel(cfg, kernel, slot, stop=stop, note=board.note)
+                summary = api_loop.run_kernel(
+                    cfg, kernel, slot, stop=stop, note=board.note, saved=lambda kernel=kernel: upload(kernel)
+                )
             except Exception as e:  # noqa: BLE001 - one kernel's bug must not end the campaign
                 board.note(f"{kernel}: FAILED with {type(e).__name__}: {e}")
                 api_loop.write_json(folder / kernel / "state.json", {"status": "crashed", "error": repr(e)})
+                upload(kernel)
                 continue
+            upload(kernel)
             if summary is not None:
                 board.note(
                     f"{kernel}: done {' '.join(summary['outcomes'])} best {summary['target']} {summary['best_ms']} ms"
@@ -421,9 +524,65 @@ def cmd_run(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path, f
                 future.result()
     finally:
         signal.signal(signal.SIGINT, previous)
+    if db is not None:
+        try:
+            counts = db.progress(args.campaign)
+        except campaign_db.DatabaseError as e:
+            board.note(f"database: no progress ({e})")
+            return 3
+        board.note(
+            f"campaign {args.campaign} in the database: " + ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
+        )
+        return 0 if set(counts) <= {"done"} else 3
     left = sum(1 for k in kernels if not (folder / k / "summary.json").exists())
     board.note(f"campaign {args.campaign}: {len(kernels) - left} of {len(kernels)} kernels finished")
     return 0 if left == 0 else 3
+
+
+def cmd_db_sync(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path, folder: pathlib.Path) -> int:
+    """Upload everything the campaign folder holds (idempotent): after an outage, or an older campaign."""
+    del repo, tools
+    db = open_database(args)
+    record = folder / "campaign.json"
+    if db is None or not record.exists():
+        if db is not None:
+            print(f"{record} is missing: nothing to upload", file=sys.stderr)
+        return 2
+    wanted = json.loads(record.read_text())
+    wanted.setdefault("campaign", args.campaign)
+    dwarfs = dwarfs_of(folder)
+    kernels = read_kernels(folder)
+    try:
+        db.join(wanted, [(dwarfs.get(k, ""), k) for k in kernels])
+        sent = 0
+        for kernel in kernels:
+            if any((folder / kernel).glob("iter*/result.json")):
+                if db.upload(folder / kernel, wanted, dwarfs.get(kernel, ""), backfill=True):
+                    sent += 1
+                else:
+                    print(f"{kernel}: skipped, the database has it claimed or finished by another runner")
+        counts = db.progress(args.campaign)
+    except campaign_db.DatabaseError as e:
+        print(f"database: {e}", file=sys.stderr)
+        return 1
+    print(f"uploaded {sent} kernels of campaign {args.campaign} to schema {db.schema} as {db.runner}")
+    print("  ".join(f"{k}: {v}" for k, v in sorted(counts.items())))
+    return 0
+
+
+def cmd_release(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path, folder: pathlib.Path) -> int:
+    """Give your unfinished kernels back to the database's queue (they restart from iteration 1 elsewhere)."""
+    del repo, tools, folder
+    db = open_database(args)
+    if db is None:
+        return 2
+    try:
+        freed = db.release(args.campaign)
+    except campaign_db.DatabaseError as e:
+        print(f"database: {e}", file=sys.stderr)
+        return 1
+    print(f"released {len(freed)} kernels of {db.runner}: {' '.join(freed) or '-'}")
+    return 0
 
 
 def campaign_target(folder: pathlib.Path) -> str:
@@ -551,7 +710,7 @@ def write_iterations(folder: pathlib.Path, dwarfs: dict[str, str]) -> pathlib.Pa
 
 def cmd_summarize(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path, folder: pathlib.Path) -> int:
     del args, repo, tools
-    dwarfs = {line.split()[1]: line.split()[0] for line in (folder / "kernels.txt").read_text().splitlines() if line}
+    dwarfs = dwarfs_of(folder)
     path = folder / "summary.csv"
     with path.open("w", newline="") as f:
         out = csv.DictWriter(f, fieldnames=SUMMARY_COLUMNS, extrasaction="ignore")
@@ -582,7 +741,7 @@ def cmd_summarize(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.P
 
 def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("command", choices=["select", "run", "status", "summarize"])
+    p.add_argument("command", choices=["select", "run", "status", "summarize", "db-sync", "release"])
     p.add_argument("--campaign", required=True, help="campaign name (folder, cluster slots, ref prefix)")
     p.add_argument("--results", help="parent of the campaign folder (default $PIPELINE_RESULTS/api-campaign)")
     p.add_argument("--model", help="model id (default PIPELINE_AGENT_MODEL)")
@@ -620,6 +779,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--force", action="store_true", help="select: rewrite kernels.txt; run: accept new settings")
     p.add_argument("--retry-wait", type=float, default=60.0, help=argparse.SUPPRESS)
     p.add_argument("--no-preflight", action="store_true", help="run: skip the check of the cluster's tools")
+    p.add_argument(
+        "--db", action="store_true", help=f"run: share the campaign through the database ({campaign_db.URL_VAR})"
+    )
+    p.add_argument(
+        "--db-texts",
+        action="store_true",
+        help="with the database: store prompt texts and reasoning too (prompts quote the NumPy references); "
+        "default the replies and the prompts' hashes",
+    )
     # Tests only: another main checkout, a folder with stand-ins for the pipeline scripts.
     p.add_argument("--repo", help=argparse.SUPPRESS)
     p.add_argument("--tools", help=argparse.SUPPRESS)
@@ -627,7 +795,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     repo = pathlib.Path(args.repo).resolve() if args.repo else repo_root()
     tools = pathlib.Path(args.tools).resolve() if args.tools else HERE
     folder = campaign_dir(args, tools)
-    commands = {"select": cmd_select, "run": cmd_run, "status": cmd_status, "summarize": cmd_summarize}
+    commands = {
+        "select": cmd_select,
+        "run": cmd_run,
+        "status": cmd_status,
+        "summarize": cmd_summarize,
+        "db-sync": cmd_db_sync,
+        "release": cmd_release,
+    }
     return commands[args.command](args, repo, tools, folder)
 
 
