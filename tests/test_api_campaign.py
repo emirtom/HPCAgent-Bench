@@ -127,6 +127,10 @@ case "$*" in
     echo "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
     echo "| abc | 0.5 | 1.0 | 0.9 | 90% | 1.00 | 400.0 | 500.0 | 0.00 | 0.00 | 5% | 20% | 61% | DRAM | 61% |"
     ;;
+  *sacctmgr*)
+    [ -z "${FAKE_NO_ACCOUNT:-}" ] && echo dphpc
+    echo other
+    ;;
   *pytest*)
     if [ -e "$FAKE_STATE/static_fail_once" ]; then rm "$FAKE_STATE/static_fail_once"; echo "1 failed, 1 passed: module global _cache"; exit 1; fi
     echo "2 passed in 0.5s"
@@ -233,6 +237,14 @@ class Server:
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args: object) -> None:
                 pass
+
+            def do_GET(self) -> None:  # the models list
+                data = json.dumps({"data": [{"id": "m/x"}, {"id": "m/y"}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
 
             def do_POST(self) -> None:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -943,3 +955,41 @@ def test_database_outages_never_stop_the_work_and_no_kernel_runs_unclaimed(
     assert campaign(repo, tools, tmp_path, "run", "--db", *other) == 3
     assert not (tmp_path / "other" / "c1" / "toy").exists()
     assert "no claim after several tries" in (tmp_path / "other" / "c1" / "campaign.log").read_text()
+
+
+def test_check_says_what_works_and_how_to_fix_what_does_not(
+    repo: pathlib.Path,
+    tools: pathlib.Path,
+    state: pathlib.Path,
+    llm: Server,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    shared: dict[str, Any],
+) -> None:
+    monkeypatch.setenv("CAMPAIGN_RUNNER", "ana")
+    assert campaign(repo, tools, tmp_path, "check", "--model", "m/x") == 0
+    out = capsys.readouterr().out
+    assert "OK   Neon: connected; campaign c1 is not in the database yet" in out and "you run as ana" in out
+    assert "OK   LLM platform: " in out and "m/x available" in out
+    assert "OK   Cluster: ssh fake-cluster works, account dphpc, tools current" in out
+    assert campaign(repo, tools, tmp_path, "select") == 0
+    assert campaign(repo, tools, tmp_path, "run", "--db", "--iterations", "1", "--model", "m/x") == 0
+    capsys.readouterr()
+    assert campaign(repo, tools, tmp_path, "check") == 0  # the campaign's own model, from the database
+    assert "campaign c1: 4 kernels, done 4" in capsys.readouterr().out
+
+    monkeypatch.setattr(api_campaign.campaign_db, "database_url", lambda environ=None: None)
+    monkeypatch.setenv("FAKE_NO_ACCOUNT", "1")
+    assert campaign(repo, tools, tmp_path, "check", "--model", "m/z") == 1
+    out = capsys.readouterr().out
+    assert "FAIL Neon: no CAMPAIGN_DATABASE_URL in keys.env" in out
+    assert "FAIL LLM platform: the key works but cannot use m/z (2 models)" in out
+    assert "FAIL Cluster: your cluster user has no Slurm account dphpc (has: other)" in out
+    (state / "ssh_down_once").touch()
+    monkeypatch.setenv("FAKE_OLD_TOOLS", "1")
+    assert campaign(repo, tools, tmp_path, "check", "--model", "m/x") == 1
+    assert "FAIL Cluster: ssh fake-cluster failed (connection refused)" in capsys.readouterr().out
+    monkeypatch.delenv("FAKE_NO_ACCOUNT")
+    assert campaign(repo, tools, tmp_path, "check", "--model", "m/x") == 1
+    assert "FAIL Cluster: " in (out := capsys.readouterr().out) and "run deploy_tools.sh" in out

@@ -80,3 +80,7 @@ feedback works and where it fails, by dwarf and by bottleneck, before the pipeli
   recorded value (an explicit different one is still refused), and `CAMPAIGN_RUNNER` can sit in keys.env. Why:
   teammates' agents should join without copying the owner's settings by hand, and two people with the same login
   name must not share claims.
+- **`api_campaign.py check` tests the three services a runner needs** (the Neon database, the LLM platform with the
+  campaign's model, and the cluster: ssh, the `dphpc` Slurm account, current tools) and prints the fix for each
+  failure, without printing a secret. The guide and the `/api-campaign` skill run it before joining. Why: a
+  teammate's agent should find a missing key or a broken ssh setup before a run, not an hour into one.

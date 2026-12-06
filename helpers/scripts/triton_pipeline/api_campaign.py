@@ -15,6 +15,7 @@ Run LOCALLY from the main checkout (it needs site.env and an API key, as api_smo
     uv run --no-project --python 3.12 $T/api_campaign.py summarize --campaign c1  # writes summary.csv
     uv run --no-project --python 3.12 $T/api_campaign.py db-sync --campaign c1    # uploads the folder to the database
     uv run --no-project --python 3.12 $T/api_campaign.py release --campaign c1    # frees your unfinished kernels
+    uv run --no-project --python 3.12 $T/api_campaign.py check --campaign c1      # can this machine run it?
 
 The campaign folder is ``$PIPELINE_RESULTS/api-campaign/<campaign>`` (``--results`` to change). ``select`` takes
 every kernel without our Triton file and every kernel with one (regenerated from scratch for comparison), drops those
@@ -60,6 +61,7 @@ from typing import Any
 import api_loop
 import api_smoke
 import campaign_db
+import llm_api
 
 HERE = pathlib.Path(__file__).resolve().parent
 
@@ -598,6 +600,84 @@ def cmd_db_sync(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Pat
     return 0
 
 
+def cmd_check(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path, folder: pathlib.Path) -> int:
+    """Whether this machine can run the campaign: the database, the LLM platform and the cluster, each with the fix
+    for what fails. It prints no secret and changes nothing."""
+    del repo
+    results: list[tuple[str, str | None, str]] = []  # (service, failure or None, what was found)
+    record = folder / "campaign.json"
+    settings = json.loads(record.read_text()) if record.exists() else {}
+
+    url = campaign_db.database_url()
+    if not url:
+        results.append(("Neon", f"no {campaign_db.URL_VAR} in keys.env: ask the campaign's owner for it", ""))
+    else:
+        db = campaign_db.Database(url)
+        try:
+            recorded, kernels = db.recorded(args.campaign)
+            counts = db.progress(args.campaign)
+        except campaign_db.DatabaseError as e:
+            results.append(("Neon", f"cannot connect ({e}): check the connection string and your network", ""))
+        else:
+            settings = recorded or settings
+            found = (
+                f"campaign {args.campaign}: {len(kernels)} kernels, "
+                + (", ".join(f"{k} {v}" for k, v in sorted(counts.items())) or "none claimed")
+                if recorded
+                else f"connected; campaign {args.campaign} is not in the database yet (its first `run --db` adds it)"
+            )
+            results.append(("Neon", None, f"{found}; you run as {db.runner}"))
+
+    model = args.model or settings.get("model") or os.environ.get("PIPELINE_AGENT_MODEL")
+    try:
+        llm = llm_api.connect(model=model or "-", provider=args.provider or settings.get("provider"), log=None)
+        llm.retries = 1
+        models = llm.models()
+    except llm_api.LLMError as e:
+        results.append(("LLM platform", f"{e}", ""))
+    else:
+        if model and model not in models:
+            results.append(("LLM platform", f"the key works but cannot use {model} ({len(models)} models)", ""))
+        else:
+            results.append(
+                ("LLM platform", None, f"{llm.provider.name} key works" + (f", {model} available" if model else ""))
+            )
+
+    try:
+        env = api_loop.site_env(tools)
+    except subprocess.CalledProcessError:
+        results.append(("Cluster", "no site.env: copy site.env.example to site.env and set PIPELINE_ROOT", ""))
+    else:
+        host, account = env["PIPELINE_SSH"], env.get("PIPELINE_ACCOUNT", "dphpc")
+        proc = subprocess.run(
+            [
+                "ssh",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=20",
+                host,
+                "sacctmgr -n -P show assoc user=$USER format=account",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        accounts = set(proc.stdout.split())
+        missing = None if proc.returncode == 255 else preflight(tools)
+        if proc.returncode == 255:
+            failure = f"ssh {host} failed ({(proc.stderr or proc.stdout).strip()[-160:]}): set up the ssh alias with key login"
+        elif account not in accounts:
+            failure = f"your cluster user has no Slurm account {account} (has: {' '.join(sorted(accounts)) or 'none'})"
+        else:
+            failure = missing
+        results.append(("Cluster", failure, f"ssh {host} works, account {account}, tools current"))
+
+    for service, failure, found in results:
+        print(f"{'FAIL' if failure else 'OK  '} {service}: {failure or found}")
+    return 1 if any(failure for _, failure, _ in results) else 0
+
+
 def cmd_release(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path, folder: pathlib.Path) -> int:
     """Give your unfinished kernels back to the database's queue (they restart from iteration 1 elsewhere)."""
     del repo, tools, folder
@@ -769,7 +849,7 @@ def cmd_summarize(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.P
 
 def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    p.add_argument("command", choices=["select", "run", "status", "summarize", "db-sync", "release"])
+    p.add_argument("command", choices=["select", "run", "status", "summarize", "db-sync", "release", "check"])
     p.add_argument("--campaign", required=True, help="campaign name (folder, cluster slots, ref prefix)")
     p.add_argument("--results", help="parent of the campaign folder (default $PIPELINE_RESULTS/api-campaign)")
     p.add_argument("--model", help="model id (default PIPELINE_AGENT_MODEL)")
@@ -821,7 +901,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = p.parse_args(argv)
     repo = pathlib.Path(args.repo).resolve() if args.repo else repo_root()
     tools = pathlib.Path(args.tools).resolve() if args.tools else HERE
-    folder = campaign_dir(args, tools)
+    try:
+        folder = campaign_dir(args, tools)
+    except subprocess.CalledProcessError:
+        if args.command != "check":
+            raise
+        folder = pathlib.Path("no-site-env") / str(args.campaign)  # check reports the missing site.env
     commands = {
         "select": cmd_select,
         "run": cmd_run,
@@ -829,6 +914,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "summarize": cmd_summarize,
         "db-sync": cmd_db_sync,
         "release": cmd_release,
+        "check": cmd_check,
     }
     return commands[args.command](args, repo, tools, folder)
 

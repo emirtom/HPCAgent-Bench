@@ -32,25 +32,55 @@ one kernel takes 30 to 45 minutes.
 
 ## One-time setup
 
-1. **Cluster access.** You need a student-cluster account with the `dphpc` GPU account, and an ssh host alias
-   `student-cluster` with key login: `ssh student-cluster true` must succeed without a password prompt.
+1. **Student cluster.** You need a student-cluster account with the `dphpc` Slurm account (from the course), and
+   ssh with key login under the alias `student-cluster`. If you have no key yet, run `ssh-keygen -t ed25519`. Then
+   add this to `~/.ssh/config`, with the login node's name from the course's cluster page:
+
+   ```text
+   Host student-cluster
+       HostName <the cluster's login node>
+       User <your cluster user>
+       IdentityFile ~/.ssh/id_ed25519
+   ```
+
+   Run `ssh-copy-id student-cluster` once (it asks for your cluster password; the user types it, never the agent).
+   After that, `ssh student-cluster true` must succeed without a prompt.
 2. **Your machine.** macOS or Linux (on Windows, WSL), with `git` and [uv](https://docs.astral.sh/uv/). Keep it
    awake and online during a run (on a Mac, run under `caffeinate -i`).
-3. **The code.** Clone `emirtom/HPCAgent-Bench` and check out `justus/api-automization`:
-   `git clone https://github.com/emirtom/HPCAgent-Bench.git && cd HPCAgent-Bench && git checkout justus/api-automization`.
+3. **The code.** Clone the fork `emirtom/HPCAgent-Bench` from GitHub, then run `git checkout justus/api-automization`
+   in it.
    Use the commit the campaign was started from: if yours builds another prompt, `run` refuses and names the commit.
 4. **`site.env`.** In `helpers/scripts/triton_pipeline/`, `cp site.env.example site.env` and set `PIPELINE_ROOT`
    to `/scratch/users/<your cluster user>`. The file is git-ignored.
 5. **`keys.env`.** In the same folder, `cp keys.env.example keys.env`, `chmod 600 keys.env`, then fill in:
-   - `SWISSAI_RESEARCH_API_KEY=` with your own Swiss AI key;
-   - `CAMPAIGN_DATABASE_URL=` with the connection string the campaign's owner (emirtom) gives you privately;
+   - `SWISSAI_RESEARCH_API_KEY=` with your own key for the Swiss AI research platform. Get it from the platform's
+     serving page (the link is in the tools README, section "The LLM provider layer").
+   - `CAMPAIGN_DATABASE_URL=` with the Neon connection string. Either the campaign's owner sends it to
+     you privately, or they invite you to the Neon project `hpcagent-api-campaign` and you copy the **pooled**
+     string from the console's Connect dialog.
    - `CAMPAIGN_RUNNER=` with your name (it owns your claims, and must differ from everyone else's).
 
    The file is git-ignored. Agents: never print, echo, paste or commit its values. Check a value is there with
    `grep -c '^CAMPAIGN_DATABASE_URL=.' keys.env`, not by reading the file.
 6. **Cluster tools.** From the repository root, run `bash helpers/scripts/triton_pipeline/deploy_tools.sh` once
    (again after pulling changes to the tools).
-7. **Smoke check.** From the repository root, set `T=helpers/scripts/triton_pipeline`, then run
+7. **Check all three connections** (it prints no secret and changes nothing):
+
+   ```bash
+   uv run --no-project --python 3.12 helpers/scripts/triton_pipeline/api_campaign.py check --campaign <campaign>
+   ```
+
+   Every line must start with `OK`:
+
+   ```text
+   OK   Neon: campaign <campaign>: 105 kernels, done 12, claimed 3, pending 90; you run as <you>
+   OK   LLM platform: swissai key works, CSCS-Inference/deepseek-ai/DeepSeek-V4.1-Flash-1017-batch available
+   OK   Cluster: ssh student-cluster works, account dphpc, tools current
+   ```
+
+   A `FAIL` line says what to fix: a missing or wrong connection string, a key that is missing or cannot use the
+   campaign's model, ssh, a missing `dphpc` account, or old cluster tools (step 6).
+8. **GPU smoke test.** From the repository root, set `T=helpers/scripts/triton_pipeline`, then run
    `bash $T/sync.sh . smoke` and `bash $T/gpu.sh smoke $(git rev-parse HEAD) jacobi_1d S`. The output must include
    `REVISION CHECK OK` and `validation: SUCCESS`.
 
@@ -67,6 +97,16 @@ effort, token budget, iterations, sizes, base commit) come from the database; `u
 Don't pass setting flags: a different value is refused. It runs until the queue is empty, then prints the
 campaign's progress. Your results stay in `$PIPELINE_RESULTS/api-campaign/<campaign>/` (default
 `~/triton-results/...`) and in the database.
+
+## Which kernels run, and in what order
+
+Nobody picks kernels by hand while a campaign runs. The owner's `select` builds the list once: every kernel the
+student cluster can run (no BLAS work, no sparse inputs), plus the 14 kernels that have our hand-guided file
+(regenerated from scratch for comparison), ordered dwarf by dwarf in turn so early results cover every dwarf. The
+owner can edit `kernels.txt` before the first `run --db`; that run copies the list and its order into the
+database. From then on, each worker takes the first pending kernel in that order. A restarted run first takes
+back its own unfinished kernels. A kernel someone gave back with `release` returns to its place in the queue.
+To run a particular set of kernels, start a separate campaign with its own name and `kernels.txt`.
 
 ## While it runs
 
@@ -95,6 +135,7 @@ campaign's progress. Your results stay in `$PIPELINE_RESULTS/api-campaign/<campa
 
 | Message | Meaning | What to do |
 |---|---|---|
+| `check` prints `FAIL` | one connection is missing or wrong | Fix what the line says, then run `check` again |
 | `no database: put CAMPAIGN_DATABASE_URL=...` | keys.env has no connection string | Ask the owner for it, then add it to keys.env |
 | `these tools build another prompt than campaign ...` | your checkout differs from the campaign's tools | `git checkout <commit it names>`, then rerun |
 | `campaign.json has X=..., this run ...` | you passed a setting flag | Drop the flag |
