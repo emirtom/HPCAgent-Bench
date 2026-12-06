@@ -534,6 +534,7 @@ FILE_ROOT_ALLOW = {
     "hpcagent_bench/harness/judge_web_search.py": "loaded by file path (containers/images/tools_launch_check.py)",
     "containers/images/verify_image.py": "runs inside an image, where hpcagent_bench may be absent",
     "tests/test_check_repo_rules.py": "synthetic offenders for this rule",
+    "tests/test_api_campaign.py": "tests standard-library tools that run without the package (Linux-only lockfile)",
 }
 #: The agent package ships into images without ``hpcagent_bench``; its own roots are its own.
 FILE_ROOT_EXEMPT_PREFIXES = ("agent/", "hpcagent_bench/benchmarks/")

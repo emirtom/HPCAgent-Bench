@@ -14,6 +14,9 @@
 #                        the CPU reference on the allocation's 3 cores. It does NOT fit a 5-minute allocation for
 #                        most kernels: run it once per final SHA in a long allocation (-t 30, STEP_TIMEOUT=1500).
 #   preset:<P>[:<dtype>] any harness preset (dtype defaults to fp32-if-allowed), e.g. preset:M, preset:S:bf16
+#   report:<P>:<run>     the report measurement of docs/sample_sc_triton.md: run-framework at preset P with -r 20
+#                        (1 warm-up + 20 timed calls), recorded under canon run <run> in $PIPELINE_ROOT/pipeline/canon.db,
+#                        the database `hpcagent-bench plot kernel-speedups` and `compare` read beside the CPU baseline
 #   probe:<P>            probe.py timing at preset P (after JIT and autotune), CUDA events, median of 20
 #   ncu:<P>              probe.py under Nsight Compute, one call: executed FLOPs, DRAM and L2 bytes, kernel time
 #                        (the hardware roofline; roofline.py report places each version on it)
@@ -46,6 +49,7 @@ KFILE=$( [ -n "$KDIR" ] && find "$KDIR" -maxdepth 1 -name "*_triton.py" | head -
 HEAD_SHA=$(git rev-parse HEAD)
 STATUS=$(git status --porcelain)
 GPU=$(nvidia-smi --query-gpu=name,driver_version,compute_cap --format=csv,noheader | head -1)
+echo "job start: $(date +%s)"  # the API campaign subtracts its submit time: the queue wait
 echo "== revision check"
 echo "host: $(hostname)  gpu: $GPU  CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-}"
 echo "path: $(pwd -P)"
@@ -72,7 +76,18 @@ harness() {  # harness <framework> <preset> <dtype> [extra]
     && log="$log"$'\n'"ERROR: step TIMEOUT after ${STEP_TIMEOUT:-240}s"
   echo "step wall time: $((SECONDS - start))s"
   echo "$log" | grep -e "validation" -e "median" -e "FAIL" -e "SUCCESS" -e "rror" | cut -c1-400 | tail -12
-  $PY "$HERE/parse_harness.py" "$KERNEL" "$EXPECT" "$p" "$d" "$f" <<<"$log"
+  local row
+  row=$($PY "$HERE/parse_harness.py" "$KERNEL" "$EXPECT" "$p" "$d" "$f" <<<"$log")
+  echo "$row"
+  # PIPELINE_STOP_ON_FAIL=1 (the API campaign): a failed step prints its log's tail for the next prompt and ends the
+  # run, so no ncu step profiles a broken kernel. Off by default: the batch workflow runs every step as before.
+  if [ "${PIPELINE_STOP_ON_FAIL:-0}" = 1 ] && [[ $row != *'"status": "SUCCESS"'* ]]; then
+    echo "== harness log (last 80 lines)"
+    echo "$log" | tail -80 | cut -c1-300
+    echo "== end harness log"
+    return 10
+  fi
+  return 0
 }
 # Nsight Compute 2026.3 comes from the cluster's CUDA module (not on the compute node's default PATH).
 NCU=$(command -v ncu || { module load cuda/13.2.2 >/dev/null 2>&1; command -v ncu; } || echo /cluster/data/cuda/x86_64/13.2.2/bin/ncu)
@@ -90,10 +105,15 @@ mkdir -p "$(dirname "$LEDGER")"
 run_steps() {
 for step in "$@"; do
   echo "== step $step"
+  local t0=$SECONDS
   case "$step" in
-    S) harness triton S "$DT" -r 3 ;;
-    default) harness triton fuzzed "$DT" ;;
-    preset:*) IFS=: read -r _ p d <<<"$step"; harness triton "$p" "${d:-$DT}" ;;
+    S) harness triton S "$DT" -r 3 || break ;;
+    default) harness triton fuzzed "$DT" || break ;;
+    preset:*) IFS=: read -r _ p d <<<"$step"; harness triton "$p" "${d:-$DT}" || break ;;
+    report:*)
+      IFS=: read -r _ p run <<<"$step"
+      harness triton "$p" "$DT" -r 20 --canon-db "$PIPELINE_ROOT/pipeline/canon.db" --canon-run "${run:?report:<P>:<run>}" \
+        || break ;;
     probe:*) $PY "$HERE/probe.py" "$KERNEL" "${step#probe:}" --dtype "$DT" --sha "$EXPECT" ;;
     ncu-full:*)
       P=${step#ncu-full:}
@@ -119,6 +139,7 @@ for step in "$@"; do
         | $PY "$HERE/roofline.py" ncu-csv "$KERNEL" "$EXPECT" "${step#ncu:}" ;;
     *) echo "unknown step $step"; return 3 ;;
   esac
+  echo "== step done $step $((SECONDS - t0))s"
 done
 }
 # Every RESULT line is appended to the kernel's ledger (one JSON object per line) for roofline.py report.

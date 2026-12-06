@@ -6,7 +6,9 @@
       Sum executed FLOPs, DRAM and L2 bytes and GPU time over every kernel launched by one call; print one line per
       launch with its utilizations and RESULT kind=ncu.
   roofline.py report <ledger.jsonl> <kernel> [--flops '<python expr over the preset params>'] [--preset M]
+                     [--sha <prefix> ...]
       One row per SHA: harness medians joined with the latest ncu row at the preset, placed on the hardware roofline.
+      --sha keeps only the SHAs that start with one of the prefixes (a kernel's ledger holds every run's rows).
 
 Everything on the roofline is MEASURED for the version itself: FLOPs are the FP instructions the GPU executed (an FMA
 counts 2; tensor-core FLOPs come from sm__ops_path_tensor_*), bytes are DRAM and L2 traffic, time is the ncu kernel
@@ -170,9 +172,11 @@ def ncu_csv(kernel: str, sha: str, preset: str) -> None:
     print("RESULT " + json.dumps(row))
 
 
-def report(ledger: str, kernel: str, flops_expr: str | None, preset: str) -> None:
+def report(ledger: str, kernel: str, flops_expr: str | None, preset: str, shas_wanted: list[str] | None = None) -> None:
     rows = [json.loads(line) for line in pathlib.Path(ledger).read_text().splitlines() if line.strip()]
     rows = [r for r in rows if r.get("kernel") == kernel]
+    if shas_wanted:
+        rows = [r for r in rows if any(r["sha"].startswith(w) for w in shas_wanted)]
     shas = list(dict.fromkeys(r["sha"] for r in rows))
     print(
         f"Hardware roofline at preset {preset}, measured per version (executed FLOPs, DRAM and L2 bytes, ncu kernel "
@@ -266,5 +270,6 @@ if __name__ == "__main__":
         ap.add_argument("kernel")
         ap.add_argument("--flops")
         ap.add_argument("--preset", default="M")
+        ap.add_argument("--sha", nargs="+", help="keep only the SHAs that start with one of these prefixes")
         a = ap.parse_args()
-        report(a.ledger, a.kernel, a.flops, a.preset)
+        report(a.ledger, a.kernel, a.flops, a.preset, a.sha)

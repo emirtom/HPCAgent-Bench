@@ -117,6 +117,7 @@ through `gpu.sh` from a copy in `$PIPELINE_ROOT/pipeline/tools/`. After changing
 | `euler_cpu_baseline.sbatch` | Euler | Numba CPU baseline for the L report |
 | `llm_api.py`, `providers.toml` | local | the LLM provider layer: one chat call to any OpenAI-compatible provider and model, logged (see below) |
 | `api_smoke.py` | local | smoke test of the API path: one LLM call writes one kernel, then sync, static tests and gpu.sh (see below) |
+| `api_loop.py`, `api_campaign.py` | local | the API campaign: five one-shot iterations per kernel, a few kernels at a time (see below) |
 
 Steps for `gpu.sh`:
 
@@ -124,6 +125,7 @@ Steps for `gpu.sh`:
 |---|---|
 | `S` | the harness at preset S (validation and median) |
 | `preset:<P>[:<dtype>]` | the harness at any preset, for example `preset:M` or `preset:S:bf16` |
+| `report:<P>:<run>` | the report measurement of `docs/sample_sc_triton.md`: the harness at preset P with 1 warm-up and 20 timed calls, recorded under canon run `<run>` in `$PIPELINE_ROOT/pipeline/canon.db` |
 | `probe:<P>` | `probe.py` timing, the median of 20 calls |
 | `ncu:<P>` | one call under ncu, giving the numbers the roofline uses |
 | `ncu-full:<P>` | `ncu --set full` on the first launch of each kernel, a saved report and the digest |
@@ -162,11 +164,14 @@ library only: run it without the project environment (the lockfile is Linux-only
 `keys.env` next to `llm_api.py` (git-ignored; copy `keys.env.example`), so it need not be exported in every shell.
 
 ```python
-import sys; sys.path.insert(0, "helpers/scripts/triton_pipeline")
+import sys
+
+sys.path.insert(0, "helpers/scripts/triton_pipeline")
 import llm_api
-llm = llm_api.connect(model="CSCS-Inference/zai-org/GLM-5.3", log="calls.jsonl")   # provider: swissai by default
+
+llm = llm_api.connect(model="CSCS-Inference/zai-org/GLM-5.3", log="calls.jsonl")  # provider: swissai by default
 reply = llm.complete([{"role": "user", "content": prompt}], temperature=0.7, seed=1, max_tokens=32000, tag="hotspot r1")
-code = llm_api.last_code_block(reply.text)        # None if the reply has no ```python block
+code = llm_api.last_code_block(reply.text)  # None if the reply has no ```python block
 ```
 
 ```bash
@@ -185,6 +190,91 @@ plumbing, not the model. Exit 0 means every harness step validated, 1 the kernel
 ```bash
 uv run --no-project --python 3.12 $T/api_smoke.py --model CSCS-Inference/zai-org/GLM-5.3 --kernel atax
 ```
+
+## The API campaign
+
+`api_campaign.py` runs every kernel the student cluster can run through five iterations, three kernels at a time,
+and collects the results for an analysis across kernels. Nothing is merged or pushed, and it makes no worktree, branch
+or checkout change: each attempt is a file in the campaign folder `$PIPELINE_RESULTS/api-campaign/<campaign>/`.
+
+- **Files, not worktrees.** The reply's module is saved as `iter<i>/kernel.py`. The cluster's revision check, the
+  ledger rows and the ncu report names key on a commit, so git plumbing (a private index, `commit-tree`) turns the
+  file into a commit on top of the base that changes only the kernel file, without touching any checkout; the ref
+  `refs/campaign/<campaign>/<kernel>/iter<i>` keeps it until the re-measurement. The prompt's files come from
+  `base-tree/`, an export of the base commit made once per campaign, so they never depend on your checkout.
+
+- **One iteration is one cluster run** (`gpu.sh -t 10 <slot> <sha> <kernel> S preset:L ncu:L ncu-full:L`): validated
+  at S, timed and profiled at L, the size the course reports (`docs/sample_sc_triton.md`); `--target` changes it. The
+  system message says so in place of the rules' "S and M only" sentences (`api_loop.SIZE_RULES`). Every
+  call is a one-shot call with api_smoke's prompt. From iteration 2 on, the prompt also carries the best kernel so
+  far with its medians, its `roofline.py report --sha` row and its ncu digest; the latest attempt if it was not the
+  best, with its error log if it failed; and a table of every attempt (hypothesis, outcome, medians). The reply is a
+  `## Hypothesis` paragraph and the module.
+- **What counts.** A reply with no code block, or a module the static tests refuse, gets one free retry; if it
+  fails again the iteration counts (`no_code`, `static_failed`). Outcomes: `ok`, `validation_failed`, `error`,
+  `timeout`, `module_state` (never the best), `no_code`, `static_failed`. Failures of the API, ssh, sync or the
+  submit limit never count: they are retried, and after three tries the kernel stops as `infra_error` and runs again
+  on the next `run`. Three kernels in a row stopped that way pause the campaign (an outage, not the kernels). A
+  pytest exit other than 1 (a missing checkout, a collection error) is the setup's fault, never the model's. A reply
+  cut off at the token limit is asked again, shorter.
+- **At the end** the best kernel (lowest L median among `ok`) gets the measurement of `docs/sample_sc_triton.md` in
+  a fresh job, `report:L:api-<campaign>`: `run-framework -p L -d fp32-if-allowed -r 20` (1 warm-up and 20 timed
+  calls, correctness checked on the first and one later call), recorded in `$PIPELINE_ROOT/pipeline/canon.db` under
+  canon run `api-<campaign>`. Copy the Euler baseline's rows (`euler_cpu_baseline.sbatch`, also L) into that database
+  and `hpcagent-bench plot kernel-speedups` / `compare` give the protocol's speedup plot and tables. For the 14 kernels
+  that already have our hand-guided file at the base, that file is measured the same way (canon run
+  `api-<campaign>-ours`), so both numbers come from 1.0.5 at the same size.
+- **Kernels.** `select` takes every open kernel without BLAS work in its NumPy reference (no OpenBLAS on the student
+  cluster) or sparse inputs (no probe or ncu support), plus the 14 done kernels, regenerated from scratch (their file
+  is never in the prompt; laplacian's example is jacobi_2d). It orders them dwarf by dwarf in turn and writes
+  `kernels.txt`; edit it before `run` to change the set. 105 kernels on 2026-12-06.
+- **Parallel.** Worker `k` measures in its own cluster checkout `<campaign>-w<k>` (three venvs, not one per kernel).
+  Since the 200-hour budget (course announcement, 2026-12-06) a student runs one GPU job at a time, so with
+  `--workers 3` (the most `run` accepts: the QOS takes 3 submitted jobs per student and refuses a 4th) one job runs
+  and the others wait in the queue (wait time is not billed); the workers gain by making
+  their LLM calls, syncs and static tests while another worker's job runs. GPU time is therefore serial: about 650
+  jobs, so every minute of an average job costs about 11 of the 200 hours. Measure the job time in the pilot.
+- **Resume and stop.** `run` records its settings in `campaign.json` and refuses different ones later (a new setting
+  is a new campaign). Rerunning it skips finished kernels and continues a partial one at its next iteration. Touch
+  `STOP` in the campaign folder, or press Ctrl-C once, to stop after the current iterations.
+- **Results.** Per kernel: `iter<i>/` (reply.md, kernel.py, gpu.out, roofline.txt, digest.txt, result.json),
+  `calls.jsonl` (every prompt and reply with tokens and time), `commands.log`, `summary.json` and `log.md`. Each
+  `result.json` holds the attempt's tokens per call (prompt, cached, completion, reasoning), its time per phase (LLM,
+  commit, sync, static tests, GPU queue wait, GPU job, roofline; queue and job come from the `job start:` line
+  `gpu_run.sh` prints), each GPU step's seconds (`== step done` lines), the S and L medians, the ncu summary at L
+  (kernel time, DRAM and L2 traffic, FLOPs, and per launch its time, DRAM and SM %, registers and active warps) and
+  the roofline cells. `log.md` shows the same as a table and a section per iteration, rewritten after every
+  iteration, with the report and reference at the end; `summary.json` adds the totals. `summarize` writes
+  `summary.csv` (one row per kernel: outcomes, iteration 1 and best L medians and their speedup, the report size and
+  median of the best kernel and of our hand-guided one with their speedup (only when both ran at the same size), bound
+  and % of roof, tokens, seconds, truncated replies), `iterations.csv` (one row per iteration of every kernel, with
+  every number above) and each kernel's `log.md` again from the saved files. The report median is a fresh
+  measurement (1 warm-up, 20 timed calls), so the best-of-five selection at L does not bias it.
+
+**Reasoning models count their thinking in `--max-tokens`.** On 2026-12-06, GLM-5.3 on the Swiss AI platform with
+the iteration-1 prompt for hotspot (17.7K prompt tokens) thought through all 32,000 tokens without answering at the
+default and at `--reasoning-effort medium` (450 to 490 s each); at `low` it answered in 63 s with 4.4K tokens and a
+105-line module. DeepSeek V4.1-Flash (`CSCS-Inference/deepseek-ai/DeepSeek-V4.1-Flash-1017-batch`; the RCP copy is
+about half as fast) thought through 32,000 tokens at every effort; at `low` with `--max-tokens 80000` it answered in
+262 s with 34.7K tokens and a 141-line module. DeepSeek takes `low`, `high`, `xhigh` or `max` and rejects `medium`.
+The platform honors `reasoning_effort` and ignores `thinking_token_budget`. Pick the model, effort and budget per
+campaign (all three are recorded in campaign.json), and try them on one kernel first.
+
+It needs the cluster tools of this branch: rerun `deploy_tools.sh` once; `run` checks that first and refuses to
+start on older tools (`--no-preflight` skips the check). Each slot checkout is cleaned (keeping `.venv`) before every
+sync. `gpu_run.sh` stops at the first failed
+harness step and prints its log's tail when `PIPELINE_STOP_ON_FAIL=1` (the campaign sets it; the batch workflow does
+not), and `roofline.py report --sha <prefix>` keeps one version's rows.
+
+```bash
+uv run --no-project --python 3.12 $T/api_campaign.py select --campaign c1 [--limit 6]      # a pilot first
+uv run --no-project --python 3.12 $T/api_campaign.py run --campaign c1 --model <id> --temperature 0.7 --reasoning-effort low
+uv run --no-project --python 3.12 $T/api_campaign.py status --campaign c1
+uv run --no-project --python 3.12 $T/api_campaign.py summarize --campaign c1
+```
+
+A full campaign is about 650 GPU jobs and, at 15 to 20 minutes per iteration, about three days with three workers:
+run it in a terminal that stays open (`caffeinate -i` on a Mac); a stop costs at most the iterations in flight.
 
 ## Known limits
 

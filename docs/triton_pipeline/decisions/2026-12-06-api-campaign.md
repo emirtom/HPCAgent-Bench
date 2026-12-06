@@ -1,0 +1,46 @@
+# An API campaign runs five one-shot iterations on every kernel the student cluster can run, three at a time
+
+Date: 2026-12-06
+
+`helpers/scripts/triton_pipeline/api_campaign.py` (with `api_loop.py`, built on 2026-12-05-llm-provider-layer.md)
+gives one model every kernel the student cluster can run today and collects the results for an analysis across
+kernels. It is a study, not a batch: the tools are on `main`, but the kernels it writes stay in the campaign folder
+and under `refs/campaign/`, and are not ours until a batch reviews them. Who: emirtom. Why: one setting over about 100 kernels shows where
+one-shot generation with profiler feedback works and where it fails, by dwarf and by bottleneck, before the
+pipeline is final (Emre's decision of 2026-12-04 to improve the pipeline before automating it, on
+branch `emre/improve-pipeline`).
+
+- **Five iterations, one cluster run each.** Every call is one-shot; between calls plain code adds all the analysis
+  of the earlier runs (medians, roofline row, ncu digest, error logs, the history of hypotheses) to the next prompt.
+  The best kernel is reported after five.
+- **The next prompt starts from the best kernel so far**, not the last attempt, with every attempt in a history
+  table so a failed idea is not proposed again.
+- **Cluster runs count.** A missing code block or a static-test refusal gets one free retry; failures of the API,
+  ssh or the cluster never count.
+- **Scope:** the open kernels without BLAS (no OpenBLAS on the student cluster) or sparse inputs (no probe/ncu
+  support), plus the 14 done kernels, regenerated from scratch and compared with our hand-guided versions measured
+  at the same base. 105 kernels on 2026-12-06.
+- **At most three kernels at a time**, one cluster checkout each: the QOS (`sacctmgr show qos etomrukcu-dphpc`,
+  2026-12-06) runs one job per student and takes three submitted (MaxSubmitJobsPU=3, DenyOnLimit refuses a fourth),
+  so `--workers` accepts 1 to 3. The other workers make their LLM calls while one job runs.
+- **Everything is logged per iteration**: tokens per call (prompt, cached, completion, reasoning), time per phase
+  (LLM, commit, sync, static tests, GPU queue, GPU job, roofline), each GPU step's seconds, the S and L medians, the
+  ncu summary and the roofline cells, in `result.json`, a readable `log.md` per kernel and `iterations.csv`. Why: the
+  experiment decisions of 2026-12-03 report tokens and GPU time next to every result.
+- **Pilot model: DeepSeek V4.1-Flash** (`CSCS-Inference/deepseek-ai/DeepSeek-V4.1-Flash-1017-batch`) at
+  `--reasoning-effort low --max-tokens 80000`. At a 32,000-token budget it never answered the hotspot prompt, at any
+  effort; at `low` with 80,000 it answered in 262 s with 34.7K tokens. GLM-5.3 at `low` was about four times faster
+  and is the fallback if the pilot's calls run too long.
+- **No worktrees or branches.** Each attempt is a file in the campaign folder, made into a commit with git plumbing
+  (private index, `commit-tree`) only because the cluster's revision check, ledger and ncu report names key on a
+  SHA; refs under `refs/campaign/` keep those commits. Prompts read an export of the base commit. Why: simpler, and
+  about 100 kernels would otherwise mean 100 worktrees and branches in the team's repository.
+- **Optimize at L and report at L, as `docs/sample_sc_triton.md` does** (identical on upstream main, 2026-12-06).
+  Each iteration is timed and profiled at preset L (S only validates); the best kernel and our hand-guided one get
+  the protocol's measurement (`run-framework -p L -d fp32-if-allowed -r 20`) into a canon.db, beside the CPU baseline
+  at L. Why: the protocol reports at L against a baseline at L, so XL would also need an XL baseline; and M fits in
+  the 32 MiB L2 for 23 kernels while L does not, so tuning at M can mislead. The timing jobs of 2026-12-06 put the
+  campaign at about 12.4 GPU hours of 200 (about 79 s per iteration, 105 kernels times 5
+  iterations, plus 0.9 h for the report runs). The pilot's first two hotspot iterations took 116 s and 35 s of GPU
+  job and about 6 minutes of LLM each (49.7K and 46.9K completion tokens at effort `low`); at 116 s per iteration the
+  campaign is about 17 to 18 GPU hours and, with three workers, about 30 hours of wall time, set by the LLM calls.

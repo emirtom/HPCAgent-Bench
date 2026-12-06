@@ -133,6 +133,8 @@ class Reply:
     completion_tokens: int
     seconds: float
     reasoning: str = ""  # the model's separate reasoning text, when the server returns one (reasoning_content)
+    reasoning_tokens: int = 0  # the part of completion_tokens spent thinking, when the server reports it
+    cached_tokens: int = 0  # the part of prompt_tokens the server served from its prefix cache, when it reports it
 
 
 class LLM:
@@ -235,6 +237,7 @@ class LLM:
         temperature: float | None = None,
         seed: int | None = None,
         max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
         tag: str = "",
         stream: Callable[[str], None] | None = None,
     ) -> Reply:
@@ -243,7 +246,13 @@ class LLM:
         With ``stream``, the reply is streamed and each piece of text goes to ``stream`` as it arrives."""
         sampling = {
             key: value
-            for key, value in (("temperature", temperature), ("seed", seed), ("max_tokens", max_tokens))
+            for key, value in (
+                ("temperature", temperature),
+                ("seed", seed),
+                ("max_tokens", max_tokens),
+                # Reasoning models count their thinking in max_tokens; the Swiss AI platform honors this field.
+                ("reasoning_effort", reasoning_effort),
+            )
             if value is not None
         }
         started = time.monotonic()
@@ -260,6 +269,8 @@ class LLM:
             completion_tokens=int(usage.get("completion_tokens") or 0),
             seconds=round(seconds, 3),
             reasoning=str(message.get("reasoning_content") or message.get("reasoning") or ""),
+            reasoning_tokens=int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0),
+            cached_tokens=int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0),
         )
         self.usage.calls += 1
         self.usage.prompt_tokens += reply.prompt_tokens
@@ -275,6 +286,7 @@ class LLM:
                 "served_model": answer.get("model"),
                 "sampling": sampling,
                 "messages": list(messages),
+                "usage": usage,
                 **dataclasses.asdict(reply),
             }
             self.log.parent.mkdir(parents=True, exist_ok=True)

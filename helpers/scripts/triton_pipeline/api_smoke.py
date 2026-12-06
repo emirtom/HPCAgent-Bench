@@ -44,6 +44,8 @@ import llm_api  # noqa: E402
 
 SC = pathlib.PurePosixPath("hpcagent_bench/benchmarks/scientific_computing")
 PILOT = SC / "structured_grids/laplacian_stencil_3d/laplacian_stencil_3d_triton.py"
+#: The conventions example when the kernel being written is the pilot itself (the API campaign regenerates it).
+PILOT_FALLBACK = SC / "structured_grids/jacobi_2d/jacobi_2d_triton.py"
 HELPERS = pathlib.PurePosixPath("hpcagent_bench/support/helpers/triton_utilities.py")
 AUTHORING = pathlib.PurePosixPath("docs/triton_authoring.md")
 AGENT = pathlib.PurePosixPath(".claude/agents/kernel-implementer.md")
@@ -147,9 +149,15 @@ def module_name(kdir: pathlib.Path) -> str:
     return refs[0].name.removesuffix("_numpy.py")
 
 
+def pilot_for(kernel: str) -> pathlib.PurePosixPath:
+    """The conventions example for a kernel: never the kernel's own file."""
+    return PILOT_FALLBACK if PILOT.name == f"{kernel}_triton.py" else PILOT
+
+
 def build_prompt(repo: pathlib.Path, kernel: str) -> list[dict[str, str]]:
     kdir = kernel_dir(repo, kernel)
     module = module_name(kdir)
+    pilot = pilot_for(kernel)
     user = USER.format(
         module=module,
         kernel=kernel,
@@ -157,8 +165,8 @@ def build_prompt(repo: pathlib.Path, kernel: str) -> list[dict[str, str]]:
         authoring=(repo / AUTHORING).read_text().strip(),
         helpers_path=HELPERS,
         helpers=(repo / HELPERS).read_text().strip(),
-        pilot_path=PILOT,
-        pilot=(repo / PILOT).read_text().strip(),
+        pilot_path=pilot,
+        pilot=(repo / pilot).read_text().strip(),
         manifest=(kdir / f"{kernel}.yaml").read_text().strip(),
         init=(kdir / f"{kernel}.py").read_text().strip(),
         reference=(kdir / f"{module}_numpy.py").read_text().strip(),
@@ -230,6 +238,7 @@ def smoke(args: argparse.Namespace) -> int:
             temperature=args.temperature,
             seed=args.seed,
             max_tokens=args.max_tokens,
+            reasoning_effort=args.reasoning_effort,
             tag="smoke-kernel",
             stream=None if args.quiet else lambda piece: print(piece, end="", flush=True),
         )
@@ -289,6 +298,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--temperature", type=float)
     p.add_argument("--seed", type=int)
     p.add_argument("--max-tokens", type=int, default=32000)
+    p.add_argument(
+        "--reasoning-effort",
+        help="for reasoning models; the values depend on the model (GLM: low/medium/high; DeepSeek V4.1: low/high/xhigh/max)",
+    )
     p.add_argument("--quiet", action="store_true", help="do not stream the reply to the terminal")
     # Tests only: another main checkout, and a folder with stand-ins for site.sh, sync.sh and gpu.sh.
     p.add_argument("--repo", help=argparse.SUPPRESS)

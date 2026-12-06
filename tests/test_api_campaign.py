@@ -1,0 +1,693 @@
+# Copyright 2026 ETH Zurich and the HPCAgent-Bench authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""helpers/scripts/triton_pipeline/api_loop.py and api_campaign.py on a scratch repo, a scripted LLM server and
+stand-in pipeline tools.
+
+No network, no key, no cluster: site.sh, sync.sh, gpu.sh, todo.sh and ssh are replaced by small scripts. gpu.sh
+plays back a per-kernel plan of outcomes (``ok <M ms>``, ``val``, ``timeout``, ``state``) and records how many jobs
+ran at once.
+"""
+
+import csv
+import dataclasses
+import http.server
+import importlib.util
+import json
+import os
+import pathlib
+import subprocess
+import sys
+import threading
+import types
+from collections.abc import Callable, Iterator
+from typing import Any
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "helpers" / "scripts" / "triton_pipeline"
+
+
+def load(name: str) -> types.ModuleType:
+    """Import a tool by file; registered in sys.modules so the next tool's ``import <name>`` finds it."""
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+load("llm_api")
+api_smoke = load("api_smoke")
+api_loop = load("api_loop")
+api_campaign = load("api_campaign")
+
+CODE = "import triton\n\n\ndef kernel(a, out):\n    pass\n"
+GOOD = f"## Hypothesis\nTile it by 128 rows.\n\n```python\n{CODE}```\n"
+SC = api_smoke.SC
+
+GPU = r"""
+import fcntl, json, os, pathlib, sys, time
+args = sys.argv[1:]
+minutes = None
+if args[0] == "-t":
+    minutes, args = args[1], args[2:]
+slot, sha, kernel, steps = args[0], args[1], args[2], args[3:]
+state = pathlib.Path(os.environ["FAKE_STATE"])
+with open(state / "lock", "w") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    plan = json.loads((state / "plan.json").read_text())
+    todo = plan.get(kernel) or ["ok 1.0"]
+    step = todo.pop(0) if len(todo) > 1 else todo[0]
+    plan[kernel] = todo
+    (state / "plan.json").write_text(json.dumps(plan))
+    running = int((state / "running").read_text() or 0) + 1 if (state / "running").exists() else 1
+    (state / "running").write_text(str(running))
+    peak = int((state / "peak").read_text()) if (state / "peak").exists() else 0
+    (state / "peak").write_text(str(max(peak, running)))
+    with open(state / "gpu_calls.jsonl", "a") as f:
+        f.write(json.dumps({"slot": slot, "sha": sha, "kernel": kernel, "steps": steps, "minutes": minutes,
+                            "stop_on_fail": os.environ.get("PIPELINE_STOP_ON_FAIL")}) + "\n")
+time.sleep(float(os.environ.get("FAKE_GPU_SLEEP", "0")))
+kind, *rest = step.split()
+ms = float(rest[0]) if rest else 1.0
+def row(preset, status="SUCCESS", median=None):
+    print("RESULT " + json.dumps({"kind": "harness", "kernel": kernel, "sha": sha, "preset": preset,
+                                  "dtype": "float32", "status": status, "median_ms": median, "reason": ""}))
+print(f"job start: {int(time.time())}")
+print("== revision check")
+print("REVISION CHECK OK")
+if steps[0].startswith("report:"):
+    _, label, run = steps[0].split(":")
+    print(f"== step {steps[0]}")
+    row(label, median=ms)
+elif kind == "ok" or kind == "state":
+    target = steps[1].split(":")[1]
+    print("== step S"); row("S", median=ms / 2); print("== step done S 12s")
+    print(f"== step preset:{target}"); row(target, median=ms); print(f"== step done preset:{target} 20s")
+    if f"ncu-full:{target}" in steps:
+        print(f"== step ncu:{target}")
+        launch = {"name": "toy_kernel", "time_ms": 0.91234567, "read_MB": 300.0, "write_MB": 100.0, "l2_MB": 500.0,
+                  "dram_pct": 61.234, "sm_pct": 12.5, "regs": 168.0, "warps_active_pct": 33.3}
+        print("RESULT " + json.dumps({"kind": "ncu", "kernel": kernel, "sha": sha, "preset": target,
+                                      "params": {"N": 4096}, "kernel_time_ms": 0.91234567, "dram_read_MB": 300.0,
+                                      "dram_write_MB": 100.0, "l2_MB": 500.0, "flops": {"fp32": 1.0e9},
+                                      "launches": [launch]}))
+        print(f"== step done ncu:{target} 15s")
+        print(f"== step ncu-full:{target}")
+        if kind == "state":
+            print("MODULE STATE ERROR: _cache changed between calls")
+        else:
+            print("DIGEST: occupancy limited by registers (168 per thread)")
+            print("RESULT " + json.dumps({"kind": "ncu-full", "kernel": kernel, "sha": sha, "report": "r"}))
+elif kind == "val":
+    print("== step S"); row("S", status="FAILED", median=0.4)
+    print("== harness log (last 80 lines)")
+    print("VALIDATION FAILED: out max abs error 3.2 > 1e-5")
+    print("== end harness log")
+with open(state / "lock", "w") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    (state / "running").write_text(str(int((state / "running").read_text()) - 1))
+"""
+
+SSH = r"""#!/bin/bash
+echo "ssh $*" >>"$FAKE_STATE/ssh.txt"
+if [ -e "$FAKE_STATE/ssh_down_once" ]; then rm "$FAKE_STATE/ssh_down_once"; echo "connection refused"; exit 255; fi
+case "$*" in
+  *PREFLIGHT*)
+    [ -z "${FAKE_OLD_TOOLS:-}" ] && echo "PREFLIGHT OK"
+    ;;
+  *roofline.py*)
+    echo "Hardware roofline at preset M"
+    echo "| SHA | harness S | harness M | GPU ms | GPU share M | exec GFLOP | DRAM MB | L2 MB | FLOP/B DRAM | FLOP/B L2 | compute | L2 | DRAM | bound | % of roof |"
+    echo "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"
+    echo "| abc | 0.5 | 1.0 | 0.9 | 90% | 1.00 | 400.0 | 500.0 | 0.00 | 0.00 | 5% | 20% | 61% | DRAM | 61% |"
+    ;;
+  *pytest*)
+    if [ -e "$FAKE_STATE/static_fail_once" ]; then rm "$FAKE_STATE/static_fail_once"; echo "1 failed, 1 passed: module global _cache"; exit 1; fi
+    echo "2 passed in 0.5s"
+    ;;
+esac
+"""
+
+
+def git(repo: pathlib.Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, text=True, capture_output=True).stdout
+
+
+def write(path: pathlib.Path, text: str, mode: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    if mode is not None:
+        path.chmod(mode)
+
+
+def add_kernel(sc: pathlib.Path, dwarf: str, name: str, reference: str, manifest: str = "") -> pathlib.Path:
+    d = sc / dwarf / name
+    write(d / f"{name}.yaml", f"name: {name}\nparameters: {{S: {{N: 4}}}}\n{manifest}")
+    write(d / f"{name}.py", "def initialize(N): ...\n")
+    write(d / f"{name}_numpy.py", f"def kernel(a, out):\n    {reference}\n")
+    return d
+
+
+@pytest.fixture
+def repo(tmp_path: pathlib.Path) -> pathlib.Path:
+    """A scratch main checkout: four open kernels (two of them BLAS or sparse) and one with our Triton file."""
+    main = tmp_path / "main"
+    sc = main / SC
+    write(main / api_smoke.AGENT, (ROOT / api_smoke.AGENT).read_text())
+    write(main / api_smoke.AUTHORING, "# Authoring Triton kernels\n")
+    write(main / api_smoke.HELPERS, "def powers_of_2(): ...\n")
+    write(main / api_smoke.PILOT, "# THE PILOT\n")
+    write(main / api_smoke.PILOT_FALLBACK, "# THE FALLBACK PILOT\n")
+    for name in ("toy", "toy2", "toy3"):
+        add_kernel(sc, "structured_grids", name, "out[:] = a + 1")
+    add_kernel(sc, "dense_linear_algebra", "mm", "out[:] = a @ a")
+    add_kernel(sc, "sparse_linear_algebra", "sp", "out[:] = a", manifest="layouts:\n  a: {offered: [csr]}\n")
+    d = add_kernel(sc, "map_reduce", "ours", "out[:] = a * 2")
+    write(d / "ours_triton.py", "# OUR HAND-GUIDED KERNEL\n")
+    git(main, "init", "-q", "-b", "main")
+    git(main, "-c", "user.name=t", "-c", "user.email=t@t", "add", "-A")
+    git(main, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "base")
+    return main
+
+
+@pytest.fixture
+def state(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib.Path:
+    s = tmp_path / "state"
+    s.mkdir()
+    (s / "plan.json").write_text("{}")
+    monkeypatch.setenv("FAKE_STATE", str(s))
+    return s
+
+
+@pytest.fixture
+def tools(tmp_path: pathlib.Path, state: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib.Path:
+    d = tmp_path / "tools"
+    write(
+        d / "site.sh",
+        "export PIPELINE_SSH=fake-cluster PIPELINE_BATCHES=/scratch/batches PIPELINE_TOOLS=/scratch/tools "
+        f"PIPELINE_LEDGER=/scratch/ledger PIPELINE_RESULTS={tmp_path / 'results'}\n",
+    )
+    write(d / "sync.sh", f'echo "sync $*" >>{state / "sync.txt"}\necho "SYNCED /scratch/batches/$2 $3"\n')
+    write(d / "gpu_fake.py", GPU)
+    write(d / "gpu.sh", f'exec {sys.executable} {d / "gpu_fake.py"} "$@"\n')
+    write(
+        d / "todo.sh",
+        'if [ "${1:-}" = --done ]; then echo "map_reduce ours"; else\n'
+        "printf 'dense_linear_algebra mm\\nsparse_linear_algebra sp\\nstructured_grids toy\\n"
+        "structured_grids toy2\\nstructured_grids toy3\\n'; fi\n",
+    )
+    write(d / "bin" / "ssh", SSH, 0o755)
+    monkeypatch.setenv("PATH", f"{d / 'bin'}{os.pathsep}{os.environ['PATH']}")
+    for var in ("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"):
+        monkeypatch.setenv(var, "t")
+    for var in ("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"):
+        monkeypatch.setenv(var, "t@t")
+    monkeypatch.setenv("FAKE_KEY", "secret")
+    return d
+
+
+def plan(state: pathlib.Path, **kernels: list[str]) -> None:
+    (state / "plan.json").write_text(json.dumps(kernels))
+
+
+def gpu_calls(state: pathlib.Path) -> list[dict[str, Any]]:
+    path = state / "gpu_calls.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+class Server:
+    """A scripted chat server: queued replies first, then GOOD for every request."""
+
+    def __init__(self) -> None:
+        self.replies: list[str] = []
+        self.requests: list[dict[str, Any]] = []
+        self.lock = threading.Lock()
+        server = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args: object) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                with server.lock:
+                    server.requests.append(body)
+                    text = server.replies.pop(0) if server.replies else GOOD
+                data = json.dumps(
+                    {
+                        "model": "served",
+                        "choices": [{"message": {"content": text}, "finish_reason": "stop"}],
+                        "usage": {
+                            "prompt_tokens": 100,
+                            "completion_tokens": 50,
+                            "completion_tokens_details": {"reasoning_tokens": 20},
+                            "prompt_tokens_details": {"cached_tokens": 60},
+                        },
+                    }
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}/v1"
+
+    def user(self, i: int) -> str:
+        return str(self.requests[i]["messages"][-1]["content"])
+
+
+@pytest.fixture
+def llm(monkeypatch: pytest.MonkeyPatch) -> Iterator[Server]:
+    server = Server()
+    real = api_loop.llm_api.connect
+
+    def connect(*, model: str | None, log: pathlib.Path, **_: object) -> object:
+        return real(base_url=server.url, api_key_env="FAKE_KEY", model=model, log=log)
+
+    monkeypatch.setattr(api_loop.llm_api, "connect", connect)
+    yield server
+    server.httpd.shutdown()
+
+
+def config(repo: pathlib.Path, tools: pathlib.Path, tmp_path: pathlib.Path, **extra: Any) -> Any:  # noqa: ANN401
+    base = git(repo, "rev-parse", "HEAD").strip()
+    values: dict[str, Any] = {"retry_wait_s": 0.0, "model": "m/x", **extra}
+    values.setdefault("tree", api_campaign.export_base(repo, base, tmp_path / "res"))
+    return api_loop.Config(campaign="c1", repo=repo, base=base, results=tmp_path / "res", tools=tools, **values)
+
+
+def run(cfg: Any, kernel: str = "toy", stop: Callable[[], bool] = lambda: False) -> Any:  # noqa: ANN401
+    return api_loop.run_kernel(cfg, kernel, "c1-w1", stop=stop)
+
+
+# -- api_loop -----------------------------------------------------------------------------------------------------
+
+
+def test_five_iterations_keep_the_best_and_feed_every_analysis_forward(
+    repo: pathlib.Path, tools: pathlib.Path, state: pathlib.Path, llm: Server, tmp_path: pathlib.Path
+) -> None:
+    plan(state, toy=["ok 2.0", "val", "ok 1.0", "ok 1.5", "timeout", "ok 1.1"])
+    summary = run(config(repo, tools, tmp_path))
+    assert summary["outcomes"] == ["ok", "validation_failed", "ok", "ok", "timeout"]
+    assert summary["target"] == "L"
+    assert (summary["best_iteration"], summary["best_ms"], summary["iter1_ms"]) == (3, 1.0, 2.0)
+    assert (summary["report"]["size"], summary["report"]["ms"], summary["report"]["canon_run"]) == ("L", 1.1, "api-c1")
+    assert summary["reference"] is None
+    assert summary["best_bound"] == "DRAM" and summary["best_roof_pct"] == "61%"
+    assert summary["prompt_tokens"] == 500 and summary["completion_tokens"] == 250
+    assert len(llm.requests) == 5
+    first = llm.user(0)
+    assert "Your earlier attempts" not in first and "which design you chose" in first
+    # Attempt 3 sees attempt 2's failure (log and hypothesis) and attempt 1 as the best, with its measurements.
+    third = llm.user(2)
+    assert "attempt 3 of 5" in third and "Best so far: attempt 1" in third
+    assert "VALIDATION FAILED: out max abs error 3.2" in third and "Tile it by 128 rows." in third
+    assert "occupancy limited by registers" in third and "| DRAM | 61% |" in third
+    assert "| 2 | validation_failed |" in third
+    # Attempt 5 builds on attempt 3 and is told that attempt 4 validated but was slower.
+    fifth = llm.user(4)
+    assert "Best so far: attempt 3" in fifth and "validated but was slower: L 1.500 ms" in fifth
+    assert "| 4 | ok | 0.750 | 1.500 | 1.50x |" in fifth
+    assert len({r["seed"] for r in llm.requests}) == 5
+    calls = gpu_calls(state)
+    assert len(calls) == 6 and all(c["slot"] == "c1-w1" and c["minutes"] == "10" for c in calls)
+    assert all(c["stop_on_fail"] == "1" for c in calls)
+    assert calls[0]["steps"] == ["S", "preset:L", "ncu:L", "ncu-full:L"] and calls[-1]["steps"] == ["report:L:api-c1"]
+    assert "lowest harness median at preset L with validation passing at S and L" in third
+    system = llm.requests[0]["messages"][0]["content"]
+    assert "timed and profiled at preset L; the reported number is a fresh measurement at L" in system
+    assert "At L most working sets" in system
+    assert "graded sizes are presets S and M" not in system
+    assert calls[-1]["sha"] == summary["best_sha"]
+    assert summary["refs"] == "refs/campaign/c1/toy" and summary["truncated_replies"] == 0
+    refs = git(repo, "for-each-ref", "--format=%(refname)", "refs/campaign/c1/toy").split()
+    assert refs == [f"refs/campaign/c1/toy/iter{i}" for i in range(1, 6)]
+    # Each attempt is the base plus the kernel file and nothing else.
+    base = git(repo, "rev-parse", "HEAD").strip()
+    assert git(repo, "rev-parse", f"{summary['best_sha']}^").strip() == base
+    changed = git(repo, "diff", "--name-only", base, summary["best_sha"]).split()
+    assert changed == [f"{SC.as_posix()}/structured_grids/toy/toy_triton.py"]
+    assert (tmp_path / "res/toy/iter3/kernel.py").read_text() == CODE
+    assert "occupancy" in (tmp_path / "res/toy/iter3/digest.txt").read_text()
+    # Everything about the run is logged: tokens, time per phase and per GPU step, and the profile of each attempt.
+    assert summary["reasoning_tokens"] == 100 and summary["cached_tokens"] == 300 and summary["llm_calls"] == 5
+    assert {"llm", "commit", "sync", "static_tests", "gpu", "gpu_queue", "gpu_job", "roofline"} <= set(
+        summary["timings"]
+    )
+    third_record = json.loads((tmp_path / "res/toy/iter3/result.json").read_text())
+    assert third_record["step_seconds"] == {"S": 12, "preset:L": 20, "ncu:L": 15}
+    assert third_record["ncu"]["kernel_time_ms"] == 0.9123 and third_record["ncu"]["launch_count"] == 1
+    assert third_record["ncu"]["launches"][0] == {
+        "name": "toy_kernel",
+        "time_ms": 0.9123,
+        "dram_pct": 61.2,
+        "sm_pct": 12.5,
+        "regs": 168.0,
+        "warps_active_pct": 33.3,
+    }
+    call = third_record["calls"][0]
+    assert (call["reasoning_tokens"], call["cached_tokens"], call["finish_reason"]) == (20, 60, "stop")
+    assert third_record["roofline_cells"]["bound"] == "DRAM" and "gpu_job" in third_record["timings"]
+    log = (tmp_path / "res/toy/log.md").read_text()
+    assert "| 3 | ok | 0.500 | 1.000 | DRAM | 61% | 100 | 50 | 20 | 1 |" in log
+    assert "- **ncu at L:** kernel time 0.912 ms over 1 launches; DRAM read 300 MB, write 100 MB" in log
+    assert "`toy_kernel` 0.912 ms, DRAM 61.2%, SM 12.5%, 168.0 registers" in log
+    assert "- **Report (api-c1):** ok, L 1.100 ms" in log and "occupancy limited by registers" in log
+
+
+def test_a_static_failure_gets_one_free_retry(
+    repo: pathlib.Path, tools: pathlib.Path, state: pathlib.Path, llm: Server, tmp_path: pathlib.Path
+) -> None:
+    (state / "static_fail_once").touch()
+    summary = run(config(repo, tools, tmp_path, iterations=2))
+    assert summary["outcomes"] == ["ok", "ok"]
+    assert len(llm.requests) == 3  # iteration 1 needed two calls
+    retry = llm.requests[1]["messages"]
+    assert retry[-2]["role"] == "assistant" and "module global _cache" in retry[-1]["content"]
+    assert len(gpu_calls(state)) == 3  # two iterations and the re-measurement
+
+
+def test_two_replies_without_code_count_as_one_iteration(
+    repo: pathlib.Path, tools: pathlib.Path, state: pathlib.Path, llm: Server, tmp_path: pathlib.Path
+) -> None:
+    llm.replies += ["I cannot.", "Still no."]
+    summary = run(config(repo, tools, tmp_path, iterations=2))
+    assert summary["outcomes"] == ["no_code", "ok"]
+    assert "no ```python block" in llm.requests[1]["messages"][-1]["content"]
+    assert "outcome no_code" in llm.user(2)
+    assert len(gpu_calls(state)) == 2
+
+
+def test_an_infrastructure_failure_is_retried_and_never_counts(
+    repo: pathlib.Path, tools: pathlib.Path, state: pathlib.Path, llm: Server, tmp_path: pathlib.Path
+) -> None:
+    (state / "ssh_down_once").touch()
+    summary = run(config(repo, tools, tmp_path, iterations=1))
+    assert summary["outcomes"] == ["ok"] and len(llm.requests) == 1
+
+
+def test_an_infrastructure_failure_that_persists_stops_the_kernel(
+    repo: pathlib.Path, tools: pathlib.Path, state: pathlib.Path, llm: Server, tmp_path: pathlib.Path
+) -> None:
+    write(tools / "sync.sh", "echo 'scp: connection closed'; exit 1\n")
+    assert run(config(repo, tools, tmp_path, iterations=1, infra_retries=2)) is None
+    status = json.loads((tmp_path / "res/toy/state.json").read_text())
+    assert status["status"] == "infra_error" and "sync.sh" in status["error"]
+    assert not (tmp_path / "res/toy/iter1/result.json").exists()
+
+
+def test_a_kernel_that_keeps_state_is_never_the_best(
+    repo: pathlib.Path, tools: pathlib.Path, state: pathlib.Path, llm: Server, tmp_path: pathlib.Path
+) -> None:
+    plan(state, toy=["state 0.5", "ok 1.0", "ok 1.0"])
+    summary = run(config(repo, tools, tmp_path, iterations=2))
+    assert summary["outcomes"] == ["module_state", "ok"] and summary["best_iteration"] == 2
+    assert "module-level state" in llm.user(1)
+
+
+def test_a_stopped_kernel_resumes_at_its_next_iteration(
+    repo: pathlib.Path, tools: pathlib.Path, state: pathlib.Path, llm: Server, tmp_path: pathlib.Path
+) -> None:
+    cfg = config(repo, tools, tmp_path, iterations=4)
+    res = tmp_path / "res" / "toy"
+    assert run(cfg, stop=lambda: (res / "iter2" / "result.json").exists()) is None
+    first_two = [(res / f"iter{i}" / "result.json").read_text() for i in (1, 2)]
+    summary = run(cfg)
+    assert summary["outcomes"] == ["ok"] * 4 and len(llm.requests) == 4
+    assert [(res / f"iter{i}" / "result.json").read_text() for i in (1, 2)] == first_two
+    assert run(cfg) == summary  # a finished kernel is not run again
+    assert len(llm.requests) == 4
+
+
+def test_our_hand_guided_kernel_is_regenerated_and_measured_for_comparison(
+    repo: pathlib.Path, tools: pathlib.Path, state: pathlib.Path, llm: Server, tmp_path: pathlib.Path
+) -> None:
+    plan(state, ours=["ok 3.0", "ok 2.9", "ok 1.2"])
+    cfg = config(repo, tools, tmp_path, iterations=1)
+    summary = run(cfg, "ours")
+    assert summary["had_ours"] is True and "OUR HAND-GUIDED" not in llm.user(0)
+    assert summary["reference"]["sha"] == cfg.base
+    assert (summary["reference"]["size"], summary["reference"]["ms"]) == ("L", 1.2)
+    assert gpu_calls(state)[-1] == {**gpu_calls(state)[-1], "sha": cfg.base, "steps": ["report:L:api-c1-ours"]}
+
+
+def test_the_campaign_leaves_the_checkout_alone_and_prompts_from_the_base(
+    repo: pathlib.Path, tools: pathlib.Path, state: pathlib.Path, llm: Server, tmp_path: pathlib.Path
+) -> None:
+    plan(state, toy=["ok 2.0", "ok 1.9"])
+    (repo / api_smoke.AUTHORING).write_text("# AN UNCOMMITTED EDIT\n")
+    git(repo, "switch", "-q", "-c", "elsewhere")
+    status, branches = git(repo, "status", "--porcelain"), git(repo, "branch", "--list")
+    assert run(config(repo, tools, tmp_path, iterations=1)) is not None
+    assert "AN UNCOMMITTED EDIT" not in llm.user(0) and "# Authoring Triton kernels" in llm.user(0)
+    assert git(repo, "status", "--porcelain") == status and git(repo, "branch", "--list") == branches
+    assert len(git(repo, "worktree", "list").splitlines()) == 1
+    assert not (tmp_path / "res" / "toy" / "git-index").exists()
+
+
+def test_the_pilot_is_never_its_own_example() -> None:
+    assert api_smoke.pilot_for("hotspot") == api_smoke.PILOT
+    assert api_smoke.pilot_for("laplacian_stencil_3d") == api_smoke.PILOT_FALLBACK
+
+
+def test_hypothesis_and_classification() -> None:
+    assert api_loop.hypothesis_of("## Hypothesis\nUse  tl.dot.\n\n```python\nx\n```") == "Use tl.dot."
+    assert api_loop.hypothesis_of("Plain words first.\n```python\nx\n```") == "Plain words first."
+    with pytest.raises(api_loop.InfraError):
+        api_loop.classify("== revision check\nREVISION CHECK FAILED; not measuring\n", [])
+    with pytest.raises(api_loop.InfraError):
+        api_loop.classify("ssh: connect to host: timed out\n", [])
+    row = {"kind": "harness", "preset": "S", "status": "ERROR", "median_ms": None, "reason": "x"}
+    timeout = "REVISION CHECK OK\n== harness log\nERROR: step TIMEOUT after 540s\n== end harness log\n"
+    assert api_loop.classify(timeout, [row])[0] == "timeout"
+    assert api_loop.classify("REVISION CHECK OK\n", [row])[0] == "error"
+    s_only = {**row, "status": "SUCCESS", "median_ms": 0.5}
+    assert api_loop.classify("REVISION CHECK OK\n", [s_only])[0] == "timeout"  # killed before M
+    # HPCAgent-Bench 1.0.5 words a failed comparison without "VALIDATION FAILED" (trial1, hotspot attempt 2).
+    mismatch = "Triton - default: vs auto: T: numeric mismatch: 1603 of 65536 elements, max rel error 1.033e-02"
+    unvalidated = {**row, "status": "UNVALIDATED", "median_ms": 0.688}
+    log = f"REVISION CHECK OK\n== harness log (last 80 lines)\n{mismatch}\n== end harness log\n"
+    assert api_loop.classify(log, [unvalidated])[0] == "validation_failed"
+
+
+@pytest.mark.parametrize(
+    ("log", "status", "reason"),
+    [
+        (
+            "Triton - default: vs auto: T: numeric mismatch: 3 of 9 elements\nTriton - default - median: 0.688ms\n",
+            "FAILED",
+            "Triton - default: vs auto: T: numeric mismatch: 3 of 9 elements",
+        ),
+        (
+            "Triton - default - default - validation: SUCCESS\nTriton - default - median: 1.0ms\n"
+            "Triton - default: later call did not validate\n",
+            "FAILED",
+            "Triton - default: later call did not validate",
+        ),
+        (
+            "Triton - default - default - validation: SUCCESS\nTriton - default - median: 1.0ms\n"
+            "Triton - default - default - later-call validation: SUCCESS\n",
+            "SUCCESS",
+            "",
+        ),
+        ("Triton - default - median: 1.0ms\n", "UNVALIDATED", "Triton - default - median: 1.0ms"),
+    ],
+)
+def test_parse_harness_reads_the_harness_wording(log: str, status: str, reason: str) -> None:
+    out = subprocess.run(
+        [sys.executable, str(SCRIPTS / "parse_harness.py"), "hotspot", "abc", "S", "float32"],
+        input=log,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    row = json.loads(out.removeprefix("RESULT "))
+    assert (row["status"], row["reason"]) == (status, reason)
+
+
+# -- api_campaign -------------------------------------------------------------------------------------------------
+
+
+def campaign(repo: pathlib.Path, tools: pathlib.Path, tmp_path: pathlib.Path, *args: str) -> int:
+    common = ["--campaign", "c1", "--repo", str(repo), "--tools", str(tools), "--base", "main"]
+    extra = ["--retry-wait", "0"]
+    return int(api_campaign.main([args[0], *common, *(extra if args[0] == "run" else []), *args[1:]]))
+
+
+def test_select_drops_blas_and_sparse_and_keeps_ours(
+    repo: pathlib.Path, tools: pathlib.Path, tmp_path: pathlib.Path
+) -> None:
+    assert campaign(repo, tools, tmp_path, "select") == 0
+    folder = tmp_path / "results" / "api-campaign" / "c1"
+    lines = (folder / "kernels.txt").read_text().splitlines()
+    assert lines == [
+        "map_reduce ours ours",
+        "structured_grids toy open",
+        "structured_grids toy2 open",
+        "structured_grids toy3 open",
+    ]
+    skipped = (folder / "skipped.txt").read_text()
+    assert "mm  # BLAS" in skipped and "sp  # sparse" in skipped
+    assert campaign(repo, tools, tmp_path, "select") == 2  # never overwritten without --force
+
+
+def test_three_workers_share_four_kernels_with_at_most_three_jobs(
+    repo: pathlib.Path,
+    tools: pathlib.Path,
+    state: pathlib.Path,
+    llm: Server,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("FAKE_GPU_SLEEP", "0.3")
+    assert campaign(repo, tools, tmp_path, "select") == 0
+    assert campaign(repo, tools, tmp_path, "run", "--iterations", "2", "--model", "m/x") == 0
+    folder = tmp_path / "results" / "api-campaign" / "c1"
+    calls = gpu_calls(state)
+    assert int((state / "peak").read_text()) <= 3
+    assert {c["slot"] for c in calls} <= {"c1-w1", "c1-w2", "c1-w3"}
+    for kernel in ("ours", "toy", "toy2", "toy3"):
+        assert len({c["slot"] for c in calls if c["kernel"] == kernel}) == 1  # a kernel stays in its slot
+        assert (folder / kernel / "summary.json").exists()
+    assert len(calls) == 4 * 3 + 1  # two iterations and a re-measurement each, plus our kernel's reference
+    record = json.loads((folder / "campaign.json").read_text())
+    assert record["model"] == "m/x" and record["iterations"] == 2 and len(record["base"]) == 40
+    assert campaign(repo, tools, tmp_path, "run", "--iterations", "3", "--model", "m/x") == 2  # one setting each
+    capsys.readouterr()
+    assert campaign(repo, tools, tmp_path, "status") == 0
+    assert "done: 4" in capsys.readouterr().out
+    assert campaign(repo, tools, tmp_path, "summarize") == 0
+    rows = (folder / "summary.csv").read_text().splitlines()
+    assert len(rows) == 5 and rows[0].startswith("dwarf,kernel,dtype")
+    assert any(r.startswith("map_reduce,ours,float32,True,done,ok ok") for r in rows)
+    with (folder / "iterations.csv").open() as f:
+        iterations = list(csv.DictReader(f))
+    assert len(iterations) == 4 * 2
+    toy = next(r for r in iterations if r["kernel"] == "toy" and r["iteration"] == "1")
+    assert (toy["outcome"], toy["target_ms"], toy["prompt_tokens"], toy["reasoning_tokens"]) == (
+        "ok",
+        "1.0",
+        "100",
+        "20",
+    )
+    assert (toy["top_launch"], toy["dram_read_MB"], toy["gflop"], toy["bound"]) == (
+        "toy_kernel",
+        "300.0",
+        "1.0",
+        "DRAM",
+    )
+    assert toy["steps_s"] == "S=12 preset:L=20 ncu:L=15" and float(toy["gpu_job_s"]) >= 0
+    (folder / "toy" / "log.md").unlink()  # summarize writes each log again from the saved results
+    assert campaign(repo, tools, tmp_path, "summarize") == 0
+    assert "## Iteration 2: ok" in (folder / "toy" / "log.md").read_text()
+
+
+def test_more_workers_than_the_cluster_takes_jobs_are_refused(
+    repo: pathlib.Path, tools: pathlib.Path, tmp_path: pathlib.Path
+) -> None:
+    with pytest.raises(SystemExit) as stop:
+        campaign(repo, tools, tmp_path, "run", "--workers", "4", "--model", "m/x")
+    assert stop.value.code == 2
+
+
+def test_a_stop_file_ends_the_campaign_without_losing_work(
+    repo: pathlib.Path, tools: pathlib.Path, state: pathlib.Path, llm: Server, tmp_path: pathlib.Path
+) -> None:
+    assert campaign(repo, tools, tmp_path, "select") == 0
+    folder = tmp_path / "results" / "api-campaign" / "c1"
+    real = api_loop.Runner.iteration
+
+    def iteration(self: Any, i: int, base: Any, done: Any) -> Any:  # noqa: ANN401
+        record = real(self, i, base, done)
+        (folder / "STOP").touch()
+        return record
+
+    api_loop.Runner.iteration = iteration  # type: ignore[method-assign]
+    try:
+        assert campaign(repo, tools, tmp_path, "run", "--iterations", "2", "--workers", "1", "--model", "m/x") == 3
+    finally:
+        api_loop.Runner.iteration = real  # type: ignore[method-assign]
+    assert len(list(folder.glob("*/iter1/result.json"))) == 1 and not list(folder.glob("*/summary.json"))
+    assert campaign(repo, tools, tmp_path, "run", "--iterations", "2", "--workers", "1", "--model", "m/x") == 0
+    assert len(list(folder.glob("*/summary.json"))) == 4
+
+
+def test_a_resumed_campaign_keeps_its_base_when_main_moves(
+    repo: pathlib.Path, tools: pathlib.Path, state: pathlib.Path, llm: Server, tmp_path: pathlib.Path
+) -> None:
+    common = ["--campaign", "c1", "--repo", str(repo), "--tools", str(tools)]
+    run = ["run", *common, "--iterations", "1", "--model", "m/x", "--retry-wait", "0"]
+    assert api_campaign.main(["select", *common[:6]]) == 0
+    assert api_campaign.main([*run, "--base", "main"]) == 0
+    folder = tmp_path / "results" / "api-campaign" / "c1"
+    base = json.loads((folder / "campaign.json").read_text())["base"]
+    git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "main moves on")
+    assert api_campaign.main(run) == 0
+    assert json.loads((folder / "campaign.json").read_text())["base"] == base
+    assert api_campaign.main([*run, "--base", "main"]) == 2  # naming the moved main is a different setting
+
+
+def test_a_campaign_refuses_to_start_on_old_cluster_tools(
+    repo: pathlib.Path,
+    tools: pathlib.Path,
+    state: pathlib.Path,
+    llm: Server,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert campaign(repo, tools, tmp_path, "select") == 0
+    monkeypatch.setenv("FAKE_OLD_TOOLS", "1")
+    assert campaign(repo, tools, tmp_path, "run", "--model", "m/x") == 2
+    assert "deploy_tools.sh" in capsys.readouterr().err and not gpu_calls(state) and not llm.requests
+
+
+def test_setup_failures_of_the_static_tests_are_not_the_kernels_fault(
+    repo: pathlib.Path, tools: pathlib.Path, state: pathlib.Path, llm: Server, tmp_path: pathlib.Path
+) -> None:
+    ssh = tools / "bin" / "ssh"
+    ssh.write_text(SSH.replace('echo "2 passed in 0.5s"', 'echo "ERROR: file or directory not found"; exit 4'))
+    assert run(config(repo, tools, tmp_path, iterations=1, infra_retries=2)) is None
+    assert json.loads((tmp_path / "res/toy/state.json").read_text())["status"] == "infra_error"
+    assert len(llm.requests) == 1  # no retry prompt blamed the model
+
+
+def test_a_truncated_reply_is_asked_to_be_shorter(
+    repo: pathlib.Path,
+    tools: pathlib.Path,
+    state: pathlib.Path,
+    llm: Server,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = api_loop.llm_api.LLM.complete
+
+    def complete(self: Any, messages: Any, **kw: Any) -> Any:  # noqa: ANN401
+        reply = real(self, messages, **kw)
+        if len(llm.requests) == 1:
+            reply = dataclasses.replace(reply, text="## Hypothesis\nLong ...", finish_reason="length")
+        return reply
+
+    monkeypatch.setattr(api_loop.llm_api.LLM, "complete", complete)
+    summary = run(config(repo, tools, tmp_path, iterations=1))
+    assert summary["outcomes"] == ["ok"] and summary["truncated_replies"] == 1
+    assert "cut off at the token limit" in llm.requests[1]["messages"][-1]["content"]
+
+
+def test_three_infrastructure_stops_in_a_row_pause_the_campaign(
+    repo: pathlib.Path, tools: pathlib.Path, state: pathlib.Path, llm: Server, tmp_path: pathlib.Path
+) -> None:
+    write(tools / "sync.sh", "echo 'scp: connection closed'; exit 1\n")
+    assert campaign(repo, tools, tmp_path, "select") == 0
+    assert campaign(repo, tools, tmp_path, "run", "--model", "m/x", "--workers", "1") == 3
+    folder = tmp_path / "results" / "api-campaign" / "c1"
+    log = (folder / "campaign.log").read_text()
+    assert "pausing: 3 kernels in a row" in log
+    assert len(list(folder.glob("*/state.json"))) == 3  # the fourth kernel was never started
