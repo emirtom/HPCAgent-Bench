@@ -84,3 +84,10 @@ feedback works and where it fails, by dwarf and by bottleneck, before the pipeli
   campaign's model, and the cluster: ssh, the `dphpc` Slurm account, current tools) and prints the fix for each
   failure, without printing a secret. The guide and the `/api-campaign` skill run it before joining. Why: a
   teammate's agent should find a missing key or a broken ssh setup before a run, not an hour into one.
+- **Kernels go `pending` → `running` → `done` in the database, with a heartbeat, and runs carry a version tag.**
+  A run probes the queue, marks the next kernel nobody runs as `running` (atomically), runs it and marks it `done`.
+  Each upload refreshes a heartbeat; a `running` kernel silent for 3 hours is taken over and restarted. Why: a
+  teammate's laptop that dies mid-run must not hold its kernel forever, and one iteration uploads every few
+  minutes, so 3 hours never catches a live run. The version tag (`--version`, `v1` from 2026-12-06) is recorded on
+  the campaign, kernel and iteration rows, so the analysis can compare pipeline versions in one database; a new
+  prompt, tool set or setting is a new campaign with the next tag. Asked for by emirtom.

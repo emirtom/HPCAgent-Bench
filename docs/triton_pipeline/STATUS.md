@@ -62,7 +62,7 @@ Since 2026-12-03 ([decisions/2026-12-03-experiment-best-of-10-vs-pipeline.md](de
   (`run --db`), which hands out the kernels, so teammates can join with their own cluster accounts. The database is
   the Neon project `hpcagent-api-campaign` (Frankfurt, emirtom's organization; trial1 backfilled 2026-12-06); ask
   emirtom for access. The one-iteration check of the final code passed (campaign `trial2`, arc_distance, 2026-12-06):
-  ready for the full run. The full campaign is named `ds-flash-1` (105 kernels selected 2026-12-06, `check` passes);
+  ready for the full run. The full campaign is named `ds-flash-1`, version `v1` (105 kernels selected 2026-12-06, `check` passes);
   teammates join it as in [api-campaign.md](api-campaign.md).
 - **New kernel batches** (`/triton-batch`): nobody is assigned for now; the 158 open kernels wait.
 

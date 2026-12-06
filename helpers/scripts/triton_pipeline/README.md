@@ -292,9 +292,12 @@ the driver (psycopg) from `api_campaign.py`'s inline script metadata; nothing el
   iteration and measurement and at the end of each kernel; `db-sync` uploads a whole folder (after an outage, or an
   older campaign such as `trial1`). A failed upload is noted in campaign.log and never stops the run; uploads pause
   five minutes and the next one catches up, as does the next `run --db` at its start.
-- **The database decides who runs what.** With `--db`, a worker runs a kernel only after claiming it in the
-  database (`FOR UPDATE SKIP LOCKED`, so two people never get the same kernel); a restarted run gets its own
-  unfinished kernels back first. If the database refuses claims three times (15 s, 60 s, 300 s apart) the worker
+- **The database decides who runs what.** With `--db`, a run first probes the queue, then a worker runs a kernel
+  only after marking it `running` in the database (`FOR UPDATE SKIP LOCKED`, so two people never get the same
+  kernel); its upload marks it `done`. A restarted run gets its own unfinished kernels back first. Every upload
+  refreshes the kernel's heartbeat; a `running` kernel with none for 3 hours (`campaign_db.STALE_HOURS`) is free to
+  take, and restarts from iteration 1. `--max-kernels N` stops after N kernels. Each campaign has a version tag
+  (`--version`, default `v1`) on its campaign, kernel and iteration rows. If the database refuses claims three times (15 s, 60 s, 300 s apart) the worker
   stops rather than run unclaimed. `release` gives your unfinished kernels back to the queue; they start again from
   iteration 1 on the next machine, since the commits an iteration was measured at live in your repository.
 - **Joining someone's campaign.** The first `run --db` records the settings and the kernel list. Anyone else runs

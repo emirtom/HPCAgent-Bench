@@ -11,7 +11,8 @@ One model writes a Triton kernel for each scientific kernel the student cluster 
 kernel. Each attempt sees what was measured for the earlier ones. Everything runs on your machine except the GPU
 work, which runs on your student-cluster account. For each kernel, in sequence:
 
-1. **Claim.** The worker takes the next kernel from the shared Postgres database (Neon), so nobody else runs it.
+1. **Claim.** The worker probes the shared Postgres database (Neon), takes the next kernel nobody runs and marks
+   it `running` under your name, in one step, so nobody else gets it.
 2. **Prompt.** Iteration 1 gets the harness guide, helpers, an example kernel, the task, the kernel's NumPy
    reference and manifest. From iteration 2 on, the prompt adds the best kernel so far with its medians, its
    roofline row and its Nsight Compute digest, the latest failure's log, and a table of every attempt.
@@ -24,7 +25,7 @@ work, which runs on your student-cluster account. For each kernel, in sequence:
 8. **Save and upload.** The iteration is written to the campaign folder and uploaded to the database. Then the
    next iteration starts at step 2.
 9. **After five attempts**, the best kernel is measured once more in a fresh job (the course's protocol at L), and
-   the kernel is marked done.
+   the kernel is marked `done` with its results.
 
 Up to three kernels run at a time (`--workers`, at most 3: the cluster takes three submitted jobs per student and
 runs one). The other workers make their LLM calls while one job runs. One iteration takes about 5 to 10 minutes;
@@ -73,7 +74,7 @@ one kernel takes 30 to 45 minutes.
    Every line must start with `OK`:
 
    ```text
-   OK   Neon: campaign <campaign>: 105 kernels, done 12, claimed 3, pending 90; you run as <you>
+   OK   Neon: campaign <campaign>: 105 kernels, done 12, pending 90, running 3; you run as <you>
    OK   LLM platform: swissai key works, CSCS-Inference/deepseek-ai/DeepSeek-V4.1-Flash-1017-batch available
    OK   Cluster: ssh student-cluster works, account dphpc, tools current
    ```
@@ -104,8 +105,14 @@ Nobody picks kernels by hand while a campaign runs. The owner's `select` builds 
 student cluster can run (no BLAS work, no sparse inputs), plus the 14 kernels that have our hand-guided file
 (regenerated from scratch for comparison), ordered dwarf by dwarf in turn so early results cover every dwarf. The
 owner can edit `kernels.txt` before the first `run --db`; that run copies the list and its order into the
-database. From then on, each worker takes the first pending kernel in that order. A restarted run first takes
-back its own unfinished kernels. A kernel someone gave back with `release` returns to its place in the queue.
+database. Each kernel's status there goes `pending` → `running` (with the runner's name, host and a heartbeat that
+every upload refreshes) → `done`; `infra_error` marks one stopped by an outage. A worker takes, in this order:
+
+1. its own unfinished kernels (a restarted run resumes them at their next iteration);
+2. in queue order, the first kernel that is `pending`, or that is `running` or `infra_error` with no heartbeat for
+   3 hours. Its runner has stopped (a closed laptop, a crash), so the kernel restarts from iteration 1 here.
+
+A kernel someone gave back with `release` returns to `pending` at its place in the queue.
 To run a particular set of kernels, start a separate campaign with its own name and `kernels.txt`.
 
 ## While it runs
@@ -116,6 +123,7 @@ To run a particular set of kernels, start a separate campaign with its own name 
   loses nothing. Ctrl-C twice quits at once and loses at most the steps in flight.
 - **Resume:** run the same command again. It continues your unfinished kernels first, at their next iteration, and
   never redoes a saved LLM reply or GPU job.
+- **One kernel at a time:** add `--max-kernels 1` (or any number) to stop after that many kernels.
 - **Stop for good:** pause, then give your unfinished kernels back so others can take them (they restart from
   iteration 1 elsewhere):
   `uv run --no-project --python 3.12 helpers/scripts/triton_pipeline/api_campaign.py release --campaign <campaign>`.
@@ -127,7 +135,7 @@ To run a particular set of kernels, start a separate campaign with its own name 
   `kernels.txt` of a `--db` campaign (the queue lives in the database).
 - Commit or push nothing unless your user asks. Never push to `main`.
 - Never print or share `keys.env` values. Never put the connection string on a command line or in a log.
-- Don't delete a campaign folder that still has claimed kernels: `release` first.
+- Don't delete a campaign folder that still has running kernels: `release` first.
 - The GPU budget is per account (200 hours, one job at a time). The whole campaign is about 12 to 18 GPU hours,
   shared among everyone who joins.
 
@@ -143,7 +151,7 @@ To run a particular set of kernels, start a separate campaign with its own name 
 | `database upload failed, retried later` | Neon was unreachable for a moment | Nothing: the next upload catches up |
 | `database: no claim after several tries` | the database stayed unreachable | Check your connection, then rerun |
 | `pausing: 3 kernels in a row stopped on infrastructure errors` | ssh, the cluster or the API is down | Read the kernels' `commands.log`, fix the cause, then rerun |
-| `not uploaded, the database has it claimed or finished by another runner` | a stale local folder | Nothing |
+| `not uploaded, the database has it running or finished by another runner` | a stale local folder (someone took the kernel over) | Nothing |
 
 ## Look at the results
 
@@ -152,8 +160,8 @@ Every iteration, call, profiled launch and re-measurement is in the database (sc
 (`psql "$CAMPAIGN_DATABASE_URL"`, the Neon console's SQL editor, or psycopg):
 
 ```sql
-SELECT kernel, outcomes, best_ms, report_ms, completion_tokens, gpu_seconds
-FROM campaign.kernel_results WHERE campaign = '<campaign>' ORDER BY kernel;
+SELECT kernel, status, runner, outcomes, best_ms, report_ms, completion_tokens, gpu_seconds
+FROM campaign.kernel_results WHERE version = 'v1' ORDER BY kernel;
 
 SELECT dwarf, avg((outcome = 'ok')::int) AS ok_rate, avg(roof_pct) AS roof_pct, sum(gpu_seconds) / 3600 AS gpu_hours
 FROM campaign.iteration_results WHERE campaign = '<campaign>' GROUP BY dwarf ORDER BY ok_rate;
@@ -172,6 +180,11 @@ caffeinate -i uv run --no-project --python 3.12 $T/api_campaign.py run --db --ca
     --max-tokens 80000 --reasoning-effort low
 ```
 
-The first `run --db` records the settings and the kernel list in the database. Everyone else joins with the
+The first `run --db` records the settings, the version tag and the kernel list in the database.
+
+**Versions.** Every campaign has a version tag (`--version`, default `v1`), recorded in campaign.json and on the
+campaign, kernel and iteration rows, so results of different pipeline versions stay apart in one database
+(`WHERE version = 'v1'`). A campaign keeps its version, as it keeps its other settings. When the prompt, the tools
+or the settings change, start a new campaign with the next tag (`--version v2`). Everyone else joins with the
 command above. To give someone access, share the connection string privately (never in the repository or a chat
 log), or add them to the Neon project `hpcagent-api-campaign` and let them copy it from the console.

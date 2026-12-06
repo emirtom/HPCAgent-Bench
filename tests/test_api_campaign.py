@@ -832,7 +832,7 @@ class FakeDatabase(campaign_db.Database):
                     "kernel": kernel,
                     "dwarf": dwarf,
                     "position": n,
-                    "status": "claimed" if held else "pending",
+                    "status": "running" if held else "pending",
                     "runner": held,
                 },
             )
@@ -845,12 +845,12 @@ class FakeDatabase(campaign_db.Database):
             k
             for k in self.tables["kernels"].values()
             if k["kernel"] not in busy
-            and (k["status"] == "pending" or (k["status"] in ("claimed", "infra_error") and k["runner"] == self.runner))
+            and (k["status"] == "pending" or (k["status"] in ("running", "infra_error") and k["runner"] == self.runner))
         ]
         free.sort(key=lambda k: (k["status"] == "pending", k["position"]))
         if not free:
             return None
-        free[0].update(status="claimed", runner=self.runner)
+        free[0].update(status="running", runner=self.runner)
         return free[0]["kernel"]
 
     def release(self, campaign: str) -> Any:  # noqa: ANN401
@@ -904,7 +904,7 @@ def test_two_people_share_one_campaign_through_the_database_and_run_each_kernel_
     assert {k: v["status"] for k, v in shared["kernels"].items()} == {
         "ours": "done",
         "toy": "done",
-        "toy2": "claimed",
+        "toy2": "running",
         "toy3": "done",
     }
     assert shared["iterations"][("toy", 1)]["runner"] == "ana"
@@ -993,3 +993,30 @@ def test_check_says_what_works_and_how_to_fix_what_does_not(
     monkeypatch.delenv("FAKE_NO_ACCOUNT")
     assert campaign(repo, tools, tmp_path, "check", "--model", "m/x") == 1
     assert "FAIL Cluster: " in (out := capsys.readouterr().out) and "run deploy_tools.sh" in out
+
+
+def test_one_kernel_at_a_time_with_a_version_tag(
+    repo: pathlib.Path,
+    tools: pathlib.Path,
+    state: pathlib.Path,
+    llm: Server,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    shared: dict[str, Any],
+) -> None:
+    assert campaign(repo, tools, tmp_path, "select") == 0
+    run = ["run", "--db", "--iterations", "1", "--model", "m/x", "--max-kernels", "1"]
+    assert campaign(repo, tools, tmp_path, *run) == 3  # one kernel done, three left
+    assert {k: v["status"] for k, v in shared["kernels"].items()} == {
+        "ours": "done",
+        "toy": "pending",
+        "toy2": "pending",
+        "toy3": "pending",
+    }
+    assert shared["campaigns"]["c1"]["version"] == "v1" and shared["iterations"][("ours", 1)]["version"] == "v1"
+    folder = tmp_path / "results" / "api-campaign" / "c1"
+    log = (folder / "campaign.log").read_text()
+    assert "queue of c1 (v1): pending 4" in log and "ours: marked running in the database" in log
+    assert campaign(repo, tools, tmp_path, "run", "--db", "--version", "v2") == 2  # a campaign keeps its version
+    assert campaign(repo, tools, tmp_path, "run", "--db") == 0  # the rest, as v1
+    assert json.loads((folder / "campaign.json").read_text())["version"] == "v1"

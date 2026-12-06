@@ -50,6 +50,7 @@ SETTINGS = {
     "report": "L",
     "base": "b" * 40,
     "prompt_hash": "p",
+    "version": "v1",
     "steps": ["S", "preset:L"],
     "tools_sha": "t",
     "created": "2026-12-06T10:00:00+00:00",
@@ -152,7 +153,7 @@ def test_claims_never_hand_one_kernel_to_two_runners(schema: str, tmp_path: path
     assert runners[0].claim("t1", [got[0]]) is None  # nothing else is free
     assert runners[0].release("t1") == [got[0]]
     assert runners[1].claim("t1", [got[1]]) == got[0]
-    assert runners[1].progress("t1") == {"claimed": 6}
+    assert runners[1].progress("t1") == {"running": 6}
 
 
 def test_errors_name_no_secret(schema: str) -> None:
@@ -175,7 +176,7 @@ def test_an_upload_never_takes_a_kernel_from_whoever_holds_it(schema: str, tmp_p
     assert bo.upload(fresh, SETTINGS)
     assert not ana.upload(stale, SETTINGS)  # ana's old folder changes nothing
     assert not ana.upload(stale, SETTINGS, backfill=True)
-    assert query(schema, "SELECT status, runner FROM {s}.kernels") == [("claimed", "bo")]
+    assert query(schema, "SELECT status, runner FROM {s}.kernels") == [("running", "bo")]
     assert query(schema, "SELECT count(*), max(runner) FROM {s}.iterations") == [(1, "bo")]  # replaced, not merged
     assert ana.claim("t1") is None
     bo_done = kernel_folder(tmp_path / "bo2", "a", done=True)
@@ -191,3 +192,23 @@ def test_a_view_whose_columns_changed_is_made_anew(schema: str) -> None:
         conn.execute(f"CREATE VIEW {schema}.iteration_results AS SELECT 1 AS old_column")
     assert campaign_db.Database(URL, schema=schema).progress("t1") == {}
     assert query(schema, "SELECT count(*) FROM {s}.kernel_results") == [(0,)]
+
+
+def test_a_kernel_whose_runner_went_silent_is_taken_over(schema: str, tmp_path: pathlib.Path) -> None:
+    ana, bo = (campaign_db.Database(URL, schema=schema, runner=r) for r in ("ana", "bo"))
+    ana.join(SETTINGS, [("grids", "a"), ("grids", "b")])
+    assert ana.claim("t1") == "a"
+    assert ana.upload(kernel_folder(tmp_path / "ana", "a", done=False), SETTINGS)  # a heartbeat
+    assert bo.claim("t1") == "b" and bo.claim("t1", ["b"]) is None  # a is running, b is bo's
+    hours = campaign_db.STALE_HOURS + 1
+    query(
+        schema,
+        f"UPDATE {{s}}.kernels SET heartbeat_at = now() - interval '{hours} hours' WHERE kernel = 'a' RETURNING 1",
+    )
+    assert bo.claim("t1", ["b"]) == "a"  # ana's laptop died: bo restarts it
+    assert not ana.upload(tmp_path / "ana" / "a", SETTINGS)  # ana coming back changes nothing
+    assert query(schema, "SELECT kernel, status, runner, version FROM {s}.kernels ORDER BY 1") == [
+        ("a", "running", "bo", "v1"),
+        ("b", "running", "bo", "v1"),
+    ]
+    assert query(schema, "SELECT DISTINCT version FROM {s}.iteration_results") == [("v1",)]

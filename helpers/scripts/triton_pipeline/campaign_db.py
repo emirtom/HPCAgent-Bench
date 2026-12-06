@@ -17,7 +17,8 @@ volume); without it a call row keeps the reply and the prompt's hashes. A kernel
 (``release``) starts again from its first iteration on the next machine: the commits an iteration was measured at
 live in the first runner's repository.
 
-Tables (one row per): ``campaigns`` (settings), ``kernels`` (queue state and the kernel's summary), ``iterations``,
+Tables (one row per): ``campaigns`` (settings, with the run's version tag), ``kernels`` (queue status
+``pending`` -> ``running`` -> ``done``, heartbeat, and the kernel's summary), ``iterations``,
 ``calls`` (LLM calls, with the reply), ``launches`` (each GPU kernel launch ncu profiled), ``measurements`` (the
 re-measurements at the report size), ``prompt_texts``. Views: ``kernel_results``, ``iteration_results``.
 """
@@ -40,6 +41,9 @@ import llm_api
 URL_VAR = "CAMPAIGN_DATABASE_URL"
 SCHEMA_VAR = "CAMPAIGN_DB_SCHEMA"
 RUNNER_VAR = "CAMPAIGN_RUNNER"
+#: A kernel ``running`` (or ``infra_error``) with no upload for this long is free to take: its runner stopped.
+#: Every iteration uploads (and so beats), and one iteration takes minutes, so a live run never comes close.
+STALE_HOURS = 3
 #: After a failed upload, uploads are skipped this long (the next one sends everything the folder holds).
 BACKOFF_S = 300.0
 TASK_HEADING = "## Your task"
@@ -97,10 +101,18 @@ CREATE TABLE IF NOT EXISTS {s}.measurements (
 );
 CREATE TABLE IF NOT EXISTS {s}.prompt_texts (hash text PRIMARY KEY, text text NOT NULL);
 """
+#: Columns added after the first tables were made (``CREATE TABLE IF NOT EXISTS`` leaves an old table as it is).
+MIGRATIONS = """
+ALTER TABLE {s}.campaigns ADD COLUMN IF NOT EXISTS version text;
+ALTER TABLE {s}.kernels ADD COLUMN IF NOT EXISTS version text;
+ALTER TABLE {s}.kernels ADD COLUMN IF NOT EXISTS heartbeat_at timestamptz;
+ALTER TABLE {s}.iterations ADD COLUMN IF NOT EXISTS version text;
+UPDATE {s}.kernels SET status = 'running' WHERE status = 'claimed';
+"""
 
 VIEWS = """
 CREATE OR REPLACE VIEW {s}.iteration_results AS
-SELECT i.campaign, i.kernel, k.dwarf, i.iteration, i.outcome, i.recorded_outcome, i.s_ms, i.target, i.target_ms, i.bound, i.roof_pct,
+SELECT i.campaign, i.version, i.kernel, k.dwarf, i.iteration, i.outcome, i.recorded_outcome, i.s_ms, i.target, i.target_ms, i.bound, i.roof_pct,
        i.hypothesis, i.gpu_seconds, i.wall_seconds, i.llm_s, i.sync_s, i.static_tests_s, i.gpu_queue_s, i.gpu_job_s,
        i.ncu_kernel_ms, i.dram_read_mb, i.dram_write_mb, i.l2_mb, i.gflop, i.launch_count,
        c.calls, c.prompt_tokens, c.completion_tokens, c.reasoning_tokens, c.cached_tokens, c.truncated,
@@ -115,7 +127,7 @@ LEFT JOIN (
 ) c USING (campaign, kernel, iteration);
 
 CREATE OR REPLACE VIEW {s}.kernel_results AS
-SELECT k.campaign, k.kernel, k.dwarf, k.status, k.runner, k.had_ours,
+SELECT k.campaign, k.version, k.kernel, k.dwarf, k.status, k.runner, k.heartbeat_at, k.had_ours,
        it.outcomes, it.ok_count, k.best_iteration, k.iter1_ms, k.best_ms,
        k.iter1_ms / NULLIF(k.best_ms, 0) AS speedup_best_vs_iter1,
        r.size AS report_size, r.ms AS report_ms, o.ms AS reference_ms,
@@ -159,6 +171,7 @@ SHARED_SETTINGS = (
     "report",
     "base",
     "prompt_hash",
+    "version",
 )
 
 HOST_LINE = re.compile(r"^host: (\S+)\s+gpu: ([^,]+)", re.M)
@@ -270,6 +283,7 @@ def rows_of(
                 "campaign": campaign,
                 "kernel": kernel,
                 "iteration": i,
+                "version": settings.get("version"),
                 "outcome": classify_again(r, out, target),
                 "recorded_outcome": r.get("outcome"),
                 "sha": r.get("sha") or None,
@@ -400,11 +414,12 @@ def rows_of(
                 }
             )
     state = read_json(kdir / "state.json") or {}
-    status = "done" if summary else "infra_error" if state.get("status") == "infra_error" else "claimed"
+    status = "done" if summary else "infra_error" if state.get("status") == "infra_error" else "running"
     rows["kernels"].append(
         {
             "campaign": campaign,
             "kernel": kernel,
+            "version": settings.get("version"),
             "dwarf": (summary or {}).get("dwarf") or dwarf or None,
             "status": status,
             "runner": runner,
@@ -439,6 +454,7 @@ def campaign_row(settings: Mapping[str, Any]) -> dict[str, Any]:
                 "prompt_hash",
                 "tools_sha",
                 "created",
+                "version",
             )
         },
         "settings": dict(settings),
@@ -487,6 +503,7 @@ class Database:
                         cur.execute("SELECT pg_advisory_xact_lock(hashtext('campaign_db schema'))")
                         cur.execute(f"CREATE SCHEMA IF NOT EXISTS {self.schema}")
                         cur.execute(TABLES.format(s=self.schema))
+                        cur.execute(MIGRATIONS.format(s=self.schema))
                         try:
                             with conn.transaction():  # a savepoint: a view whose columns changed is made anew
                                 cur.execute(VIEWS.format(s=self.schema))
@@ -549,31 +566,43 @@ class Database:
                 self.upsert(cur, "campaigns", [campaign_row(settings)])
                 known = dict(settings)
             cur.execute(
-                f"INSERT INTO {self.schema}.kernels (campaign, kernel, dwarf, position) "
-                f"SELECT %s, k, d, p FROM unnest(%s::text[], %s::text[]) WITH ORDINALITY AS t(k, d, p) "
+                f"INSERT INTO {self.schema}.kernels (campaign, kernel, version, dwarf, position) "
+                f"SELECT %s, k, %s, d, p FROM unnest(%s::text[], %s::text[]) WITH ORDINALITY AS t(k, d, p) "
                 f"ON CONFLICT (campaign, kernel) DO NOTHING",
-                (settings["campaign"], [k for _, k in kernels], [d for d, _ in kernels]),
+                (settings["campaign"], settings.get("version"), [k for _, k in kernels], [d for d, _ in kernels]),
             )
             return known
 
     def claim(self, campaign: str, busy: Sequence[str] = ()) -> str | None:
-        """The next kernel for this runner: one of its own unfinished ones first (a resumed run), then a pending one,
-        claimed atomically; None when nothing is left. ``busy`` are kernels this process runs already."""
+        """Mark the next kernel nobody runs as ``running`` by this runner and return it; None when nothing is left.
+        First this runner's own unfinished kernels (a resumed run), then in queue order the pending ones and those
+        whose runner stopped: ``running`` or ``infra_error`` with no heartbeat for STALE_HOURS (a dead laptop; the
+        kernel restarts from iteration 1). Atomic, so two runners never get the same kernel. ``busy`` are kernels
+        this process runs already."""
         with self.connect() as conn, conn.cursor() as cur:
             cur.execute(
                 f"""
-                UPDATE {self.schema}.kernels SET status = 'claimed', runner = %(runner)s, host = %(host)s,
-                       claimed_at = now()
+                UPDATE {self.schema}.kernels SET status = 'running', runner = %(runner)s, host = %(host)s,
+                       claimed_at = now(), heartbeat_at = now()
                 WHERE (campaign, kernel) = (
                     SELECT campaign, kernel FROM {self.schema}.kernels
                     WHERE campaign = %(campaign)s AND NOT (kernel = ANY(%(busy)s::text[]))
-                      AND (status = 'pending' OR (status IN ('claimed', 'infra_error') AND runner = %(runner)s))
-                    ORDER BY (status <> 'pending') DESC, position
+                      AND (status = 'pending'
+                           OR (status IN ('running', 'infra_error')
+                               AND (runner = %(runner)s
+                                    OR coalesce(heartbeat_at, claimed_at) < now() - make_interval(hours => %(stale)s))))
+                    ORDER BY (status <> 'pending' AND runner = %(runner)s) DESC, position
                     LIMIT 1 FOR UPDATE SKIP LOCKED
                 )
                 RETURNING kernel
                 """,
-                {"runner": self.runner, "host": self.host, "campaign": campaign, "busy": list(busy)},
+                {
+                    "runner": self.runner,
+                    "host": self.host,
+                    "campaign": campaign,
+                    "busy": list(busy),
+                    "stale": STALE_HOURS,
+                },
             )
             hit = cur.fetchone()
             return str(hit[0]) if hit else None
@@ -583,7 +612,7 @@ class Database:
         with self.connect() as conn, conn.cursor() as cur:
             cur.execute(
                 f"UPDATE {self.schema}.kernels SET status = 'pending', runner = NULL, host = NULL, claimed_at = NULL "
-                f"WHERE campaign = %s AND runner = %s AND status IN ('claimed', 'infra_error') RETURNING kernel",
+                f"WHERE campaign = %s AND runner = %s AND status IN ('running', 'infra_error') RETURNING kernel",
                 (campaign, self.runner),
             )
             return sorted(str(r[0]) for r in cur.fetchall())
@@ -625,17 +654,18 @@ class Database:
                 kernel["status"], kernel["runner"] = "pending", None  # a backfill of a partial kernel claims nothing
             cur.execute(
                 f"""
-                INSERT INTO {self.schema}.kernels (campaign, kernel, dwarf, status, runner, host, had_ours,
-                    best_iteration, best_sha, iter1_ms, best_ms, summary, finished_at)
-                VALUES (%(campaign)s, %(kernel)s, %(dwarf)s, %(status)s, %(runner)s, %(host)s, %(had_ours)s,
-                    %(best_iteration)s, %(best_sha)s, %(iter1_ms)s, %(best_ms)s, %(summary)s,
-                    CASE WHEN %(status)s = 'done' THEN now() END)
+                INSERT INTO {self.schema}.kernels (campaign, kernel, version, dwarf, status, runner, host, had_ours,
+                    best_iteration, best_sha, iter1_ms, best_ms, summary, finished_at, heartbeat_at)
+                VALUES (%(campaign)s, %(kernel)s, %(version)s, %(dwarf)s, %(status)s, %(runner)s, %(host)s,
+                    %(had_ours)s, %(best_iteration)s, %(best_sha)s, %(iter1_ms)s, %(best_ms)s, %(summary)s,
+                    CASE WHEN %(status)s = 'done' THEN now() END, now())
                 ON CONFLICT (campaign, kernel) DO UPDATE SET
                     dwarf = COALESCE(EXCLUDED.dwarf, kernels.dwarf), status = EXCLUDED.status,
                     runner = EXCLUDED.runner, host = EXCLUDED.host, had_ours = EXCLUDED.had_ours,
                     best_iteration = EXCLUDED.best_iteration, best_sha = EXCLUDED.best_sha,
                     iter1_ms = EXCLUDED.iter1_ms, best_ms = EXCLUDED.best_ms, summary = EXCLUDED.summary,
-                    finished_at = COALESCE(kernels.finished_at, EXCLUDED.finished_at)
+                    finished_at = COALESCE(kernels.finished_at, EXCLUDED.finished_at),
+                    version = COALESCE(EXCLUDED.version, kernels.version), heartbeat_at = now()
                 """,
                 {
                     **kernel,
@@ -656,7 +686,7 @@ class Database:
             return False
         try:
             if not self.upload(kdir, settings, dwarf):
-                self.note(f"{kdir.name}: not uploaded, the database has it claimed or finished by another runner")
+                self.note(f"{kdir.name}: not uploaded, the database has it running or finished by another runner")
         except Exception as e:  # noqa: BLE001 - an upload must never stop a run
             self.failed_at = time.monotonic()
             self.note(f"{kdir.name}: database upload failed, retried later ({scrub(str(e))})")

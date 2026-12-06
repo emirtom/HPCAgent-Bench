@@ -81,6 +81,7 @@ SETTINGS = (
     "steps",
     "target",
     "report",
+    "version",
 )
 SUMMARY_COLUMNS = (
     "dwarf",
@@ -282,6 +283,7 @@ def settings_rest(args: argparse.Namespace) -> dict[str, Any]:
         "steps": list(args.steps or default_steps(args.target)),
         "target": args.target,
         "report": args.report,
+        "version": args.version,
     }
 
 
@@ -347,6 +349,8 @@ def dwarfs_of(folder: pathlib.Path) -> dict[str, str]:
     return {line.split()[1]: line.split()[0] for line in lines if line.strip() and not line.startswith("#")}
 
 
+#: The version tag a new campaign gets without --version: the pipeline as of 2026-12-06 (prompt, tools, settings).
+VERSION = "v1"
 #: Settings a flag left unset takes from the campaign's record, else from these.
 DEFAULTS = {"max_tokens": 32000, "iterations": 5, "minutes": 10, "target": api_loop.TARGET, "report": api_loop.REPORT}
 #: Flags that name a setting (argparse dest), in SETTINGS order without the base.
@@ -361,6 +365,7 @@ SETTING_FLAGS = (
     "steps",
     "target",
     "report",
+    "version",
 )
 
 
@@ -372,6 +377,8 @@ def fill_settings(args: argparse.Namespace, known: dict[str, Any] | None) -> Non
     for key, value in DEFAULTS.items():
         if getattr(args, key) is None:
             setattr(args, key, value)
+    if args.version is None and not known:  # campaigns from before version tags keep none
+        args.version = VERSION
 
 
 def cmd_run(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path, folder: pathlib.Path) -> int:
@@ -482,6 +489,17 @@ def cmd_run(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path, f
     tried_lock = threading.Lock()
     where = "from the database's queue" if db is not None else "to run"
     board.note(f"campaign {args.campaign}: {len(pending)} of {len(kernels)} kernels {where}, {args.workers} workers")
+    if db is not None:  # probe the queue before claiming anything
+        try:
+            counts = db.progress(args.campaign)
+        except campaign_db.DatabaseError as e:
+            print(f"database: {e}", file=sys.stderr)
+            return 2
+        board.note(
+            f"queue of {args.campaign} ({wanted.get('version') or 'no version'}): "
+            + ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
+        )
+    started = [0]  # kernels this run has taken, for --max-kernels
 
     def upload(kernel: str) -> None:
         if db is not None:
@@ -493,6 +511,17 @@ def cmd_run(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path, f
                 upload(kernel)
 
     def next_kernel() -> str | None:
+        with tried_lock:
+            if args.max_kernels is not None and started[0] >= args.max_kernels:
+                return None
+            started[0] += 1  # given back below when no kernel comes
+        kernel = take_kernel()
+        if kernel is None:
+            with tried_lock:
+                started[0] -= 1
+        return kernel
+
+    def take_kernel() -> str | None:
         if db is None:
             try:
                 return work.get_nowait()
@@ -505,6 +534,8 @@ def cmd_run(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path, f
                     kernel = db.claim(args.campaign, sorted(tried | done))
                     if kernel is not None:
                         tried.add(kernel)
+                if kernel is not None:
+                    board.note(f"{kernel}: marked running in the database")
                 return kernel
             except campaign_db.DatabaseError as e:
                 board.note(f"database: no claim ({e}); trying again in {wait:.0f} s")
@@ -590,7 +621,7 @@ def cmd_db_sync(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Pat
                 if db.upload(folder / kernel, wanted, dwarfs.get(kernel, ""), backfill=True):
                     sent += 1
                 else:
-                    print(f"{kernel}: skipped, the database has it claimed or finished by another runner")
+                    print(f"{kernel}: skipped, the database has it running or finished by another runner")
         counts = db.progress(args.campaign)
     except campaign_db.DatabaseError as e:
         print(f"database: {e}", file=sys.stderr)
@@ -622,7 +653,7 @@ def cmd_check(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path,
             settings = recorded or settings
             found = (
                 f"campaign {args.campaign}: {len(kernels)} kernels, "
-                + (", ".join(f"{k} {v}" for k, v in sorted(counts.items())) or "none claimed")
+                + (", ".join(f"{k} {v}" for k, v in sorted(counts.items())) or "none started")
                 if recorded
                 else f"connected; campaign {args.campaign} is not in the database yet (its first `run --db` adds it)"
             )
@@ -877,6 +908,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument(
         "--report",
         help="preset of the report measurement, docs/sample_sc_triton.md's (default: the campaign's, else L)",
+    )
+    p.add_argument(
+        "--version",
+        help="the campaign's version tag, recorded in campaign.json and every database row (default: the "
+        f"campaign's, else {VERSION})",
+    )
+    p.add_argument(
+        "--max-kernels",
+        type=int,
+        help="run: take at most this many kernels, then stop (default: until the queue is empty)",
     )
     p.add_argument(
         "--steps", nargs="+", help="gpu.sh steps per iteration (default S preset:T ncu:T ncu-full:T, T=--target)"
