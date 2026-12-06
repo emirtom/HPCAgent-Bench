@@ -18,6 +18,7 @@ import secrets
 import sys
 import types
 from collections.abc import Iterator
+from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -36,7 +37,7 @@ def load(name: str) -> types.ModuleType:
 
 load("llm_api")
 load("api_smoke")
-load("api_loop")
+api_loop = load("api_loop")
 campaign_db = load("campaign_db")
 URL = campaign_db.database_url()
 psycopg = pytest.importorskip("psycopg")
@@ -88,7 +89,11 @@ def kernel_folder(root: pathlib.Path, name: str, *, done: bool) -> pathlib.Path:
         (d / f"iter{i}" / "result.json").write_text(json.dumps(record))
         (d / f"iter{i}" / "reply.md").write_text(f"reply {i}")
     if done:
+        reps = [0.9 + 0.001 * i for i in range(20)]
         report = {"sha": "s2", "size": "L", "canon_run": "api-t1", "outcome": "ok", "ms": 0.9, "gpu_seconds": 20}
+        report |= {"reps_ms": reps, "driver": "615.71.09", **api_loop.median_ci(reps)}
+        reference = {**report, "sha": "b", "canon_run": "api-t1-ours", "ms": 1.0, "reps_ms": [x + 0.1 for x in reps]}
+        reference |= api_loop.median_ci(reference["reps_ms"])
         summary = {
             "kernel": name,
             "dwarf": "grids",
@@ -98,6 +103,7 @@ def kernel_folder(root: pathlib.Path, name: str, *, done: bool) -> pathlib.Path:
             "best_ms": 1.0,
             "had_ours": False,
             "report": report,
+            "reference": reference,
         }
         (d / "summary.json").write_text(json.dumps(summary))
     return d
@@ -127,7 +133,7 @@ def test_uploads_repeat_unchanged_and_the_views_answer(schema: str, tmp_path: pa
         "SELECT (SELECT count(*) FROM {s}.iterations), (SELECT count(*) FROM {s}.calls), "
         "(SELECT count(*) FROM {s}.launches), (SELECT count(*) FROM {s}.measurements)",
     )
-    assert counts == [(2, 2, 2, 1)]
+    assert counts == [(2, 2, 2, 2)]
     rows = query(
         schema,
         "SELECT kernel, status, ok_count, best_ms, report_ms, speedup_best_vs_iter1, prompt_tokens "
@@ -137,6 +143,12 @@ def test_uploads_repeat_unchanged_and_the_views_answer(schema: str, tmp_path: pa
     assert query(schema, "SELECT roof_pct, llm_s, raw->>'sha' FROM {s}.iterations WHERE iteration = 1") == [
         (61.0, 3.0, "s1")
     ]
+    stats = query(
+        schema,
+        "SELECT report_reps, round(report_median_ms::numeric, 4), llm_vs_ours, round(speedup_llm_vs_ours::numeric, 3), "
+        "mann_whitney_p < 1e-6, report_driver FROM {s}.kernel_results WHERE kernel = 'a'",
+    )
+    assert stats == [(20, Decimal("0.9095"), "llm_faster", Decimal("1.110"), True, "615.71.09")]
     other = dict(SETTINGS, iterations=5)
     with pytest.raises(campaign_db.DatabaseError, match="other settings"):
         campaign_db.Database(URL, schema=schema, runner="bo").join(other, [])

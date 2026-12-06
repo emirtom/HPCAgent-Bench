@@ -226,7 +226,13 @@ or checkout change: each attempt is a file in the campaign folder `$PIPELINE_RES
   canon run `api-<campaign>`. Copy the Euler baseline's rows (`euler_cpu_baseline.sbatch`, also L) into that database
   and `hpcagent-bench plot kernel-speedups` / `compare` give the protocol's speedup plot and tables. For the 14 kernels
   that already have our hand-guided file at the base, that file is measured the same way (canon run
-  `api-<campaign>-ours`), so both numbers come from 1.0.5 at the same size.
+  `api-<campaign>-ours`), so both numbers come from 1.0.5 at the same size. The report step then prints the canon
+  row it wrote as a `CANON {...}` line: the 20 CUDA-event times, kept in `report.json` with their median and a
+  distribution-free confidence interval (`api_loop.median_ci`: the 6th and 15th of 20 sorted times, coverage
+  0.959). `summary.json`'s `comparison` sets the two side by side (`api_loop.compare`: non-overlapping intervals,
+  a Mann-Whitney p-value, the speedup with the intervals' bounds). Every job also prints `gpu state` lines (clocks,
+  power, temperature, throttle reasons; idle and after each timed step). The guide's
+  [How we measure](../../../docs/triton_pipeline/api-campaign.md#how-we-measure) is the methods note.
 - **Kernels.** `select` takes every open kernel without BLAS work in its NumPy reference (no OpenBLAS on the student
   cluster) or sparse inputs (no probe or ncu support), plus the 14 done kernels, regenerated from scratch (their file
   is never in the prompt; laplacian's example is jacobi_2d). It orders them dwarf by dwarf in turn and writes
@@ -310,10 +316,13 @@ the driver (psycopg) from `api_campaign.py`'s inline script metadata; nothing el
   where, and the kernel's summary), `iterations` (one row per iteration: outcome as the current classifier reads the
   saved job and as recorded, medians, bound and % of roof, seconds per phase, ncu totals, hypothesis, code, error,
   roofline and digest, the GPU host and torch/CUDA/Triton versions, runner and tools commit, and the whole
-  result.json as `raw`), `calls` (tokens, seconds, finish reason, the reply, and hashes of the prompt's system,
-  shared and kernel parts), `launches` (each profiled GPU launch), `measurements` (the report and reference runs)
-  and `prompt_texts`. Views `iteration_results` and `kernel_results` give one row per iteration and per kernel with
-  token and time totals and the speedups. Prompt texts and the models' reasoning are stored only with `--db-texts`:
+  result.json as `raw`; also the driver and the `gpu state` lines as `gpu_state`), `calls` (tokens, seconds, finish reason, the reply, and hashes of the prompt's system,
+  shared and kernel parts), `launches` (each profiled GPU launch), `measurements` (the report and reference runs:
+  the printed median `ms`, the 20 timed runs `reps_ms`, their `median_ms` with `ci_low_ms`, `ci_high_ms` and
+  `ci_level`, node, driver and GPU state) and `prompt_texts`; `kernels.comparison` holds `api_loop.compare`'s
+  result. Views `iteration_results` and `kernel_results` give one row per iteration and per kernel with
+  token and time totals, the speedups, the report's interval and the LLM-vs-ours verdict (`llm_vs_ours`,
+  `speedup_llm_vs_ours` with `speedup_low` and `speedup_high`, `mann_whitney_p`). Prompt texts and the models' reasoning are stored only with `--db-texts`:
   the prompts quote the NumPy references, which carry canary lines, and reasoning is most of the volume.
 
 ```bash
@@ -323,15 +332,18 @@ uv run --no-project --python 3.12 $T/api_campaign.py release --campaign c1      
 ```
 
 ```sql
-SELECT dwarf, count(*) FILTER (WHERE outcome = 'ok') * 1.0 / count(*) AS ok_rate, avg(roof_pct) AS roof
-FROM campaign.iteration_results WHERE campaign = 'c1' GROUP BY dwarf ORDER BY ok_rate;
-SELECT kernel, outcomes, best_ms, report_ms, speedup_report_vs_reference FROM campaign.kernel_results;
+SELECT dwarf, count(*) FILTER (WHERE outcome = 'ok') * 1.0 / count(*) AS ok_share,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY roof_pct) AS median_roof_pct   -- a ratio: never averaged
+FROM campaign.iteration_results WHERE campaign = 'c1' GROUP BY dwarf ORDER BY ok_share;
+SELECT kernel, outcomes, report_median_ms, report_ci_low_ms, report_ci_high_ms, llm_vs_ours, speedup_llm_vs_ours
+FROM campaign.kernel_results;
 ```
 
 The tests run against a real database in a throwaway schema when `CAMPAIGN_DATABASE_URL` is set (they skip
 otherwise; any Postgres works, for example a local `postgres:17` container):
 `uv run --no-project --python 3.12 --with pytest --with 'psycopg[binary]' python -m pytest -q -p no:cacheprovider --noconftest tests/test_campaign_db.py`.
-A new column needs an `ALTER TABLE` on an existing database (the tables are made with `CREATE TABLE IF NOT EXISTS`).
+A new column goes into `campaign_db.MIGRATIONS` (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`), which every client runs
+once per process: the tables are made with `CREATE TABLE IF NOT EXISTS`, which leaves an existing table as it is.
 
 ## Known limits
 

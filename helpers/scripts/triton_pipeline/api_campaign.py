@@ -164,6 +164,7 @@ def preflight(tools: pathlib.Path) -> str | None:
     t = env["PIPELINE_TOOLS"]
     check = (
         f"grep -q PIPELINE_STOP_ON_FAIL {t}/gpu_run.sh && grep -q 'report:\\*)' {t}/gpu_run.sh && "
+        f"grep -q 'CANON ' {t}/gpu_run.sh && grep -q '^gpu_state()' {t}/gpu_run.sh && "
         f"grep -q -- '--sha' {t}/roofline.py && echo PREFLIGHT OK"
     )
     proc = subprocess.run(

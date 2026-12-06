@@ -81,10 +81,16 @@ print("== revision check")
 print("host: node01  gpu: NVIDIA GeForce RTX 5060 Ti, 615.71.09, 12.0  CUDA_VISIBLE_DEVICES=0")
 print("REVISION CHECK OK")
 print("torch 2.14.1+cu132 cuda 13.2 triton 3.8.0")
+state_line = "2805 MHz, 3090 MHz, 13801 MHz, 14001 MHz, 52.30 W, 180.00 W, 45, Enabled, Default, 0x0000000000000000"
+print(f"gpu state: idle: {state_line}")
 if steps[0].startswith("report:"):
     _, label, run = steps[0].split(":")
     print(f"== step {steps[0]}")
     row(label, median=ms)
+    print(f"gpu state: {label}: {state_line}")
+    reps = [ms * (1 + 0.002 * (i - 9.5)) for i in range(20)]  # median ms, ranks 6 and 15 at ms * (1 -+ 0.009)
+    print("CANON " + json.dumps({"run": run, "kernel": kernel, "preset": label, "timer": "cuda_events",
+                                 "median_ms": ms, "reps_ms": reps}))
 elif kind == "ok" or kind == "state":
     target = steps[1].split(":")[1]
     print("== step S"); row("S", median=ms / 2); print("== step done S 12s")
@@ -499,6 +505,45 @@ def test_our_hand_guided_kernel_is_regenerated_and_measured_for_comparison(
     assert summary["reference"]["sha"] == cfg.base
     assert (summary["reference"]["size"], summary["reference"]["ms"]) == ("L", 1.2)
     assert gpu_calls(state)[-1] == {**gpu_calls(state)[-1], "sha": cfg.base, "steps": ["report:L:api-c1-ours"]}
+    report = summary["report"]
+    assert summary["reference"]["n"] == 20 and summary["reference"]["median_ms"] == pytest.approx(1.2)
+    assert (report["n"], report["median_ms"], report["timer"]) == (20, pytest.approx(2.9), "cuda_events")
+    assert (report["ci_low_ms"], report["ci_high_ms"]) == (pytest.approx(2.9 * 0.991), pytest.approx(2.9 * 1.009))
+    assert (
+        report["ci_level"] == 0.9586 and report["driver"] == "615.71.09" and report["gpu_state"]["L"]["sm_mhz"] == 2805
+    )
+    c = summary["comparison"]
+    assert (c["verdict"], c["speedup"], c["same_node"], c["same_driver"]) == (
+        "ours_faster",
+        pytest.approx(1.2 / 2.9),
+        True,
+        True,
+    )
+    assert c["speedup_low"] < c["speedup"] < c["speedup_high"] and c["mann_whitney_p"] < 1e-6
+    assert "**LLM vs ours:** ours_faster" in (cfg.results / "ours" / "log.md").read_text()
+    kernel = campaign_db.rows_of(cfg.results / "ours", {"campaign": "c1"}, runner="me")["kernels"][0]
+    assert kernel["comparison"] == c
+
+
+def test_report_statistics_assume_no_distribution() -> None:
+    ci = api_loop.median_ci([float(x) for x in range(20, 0, -1)])
+    assert ci == {"n": 20, "median_ms": 10.5, "ci_low_ms": 6.0, "ci_high_ms": 15.0, "ci_level": 0.9586}
+    assert api_loop.median_ci([1.0] * 5) is None  # no interval from 5 samples
+    assert api_loop.median_ci([3.0, 1.0, 2.0, 6.0, 5.0, 4.0])["ci_level"] == 0.9688
+    # scipy.stats.mannwhitneyu(a, b, method="asymptotic") gives the same p-values
+    a, b = [1.0 + 0.01 * i for i in range(20)], [1.1 + 0.01 * i for i in range(20)]
+    assert api_loop.mann_whitney_p(a, b) == pytest.approx(3.6926726575382554e-05)
+    tied = ([1, 2, 2, 3, 3, 3, 4, 5], [2, 3, 4, 4, 5, 6, 6, 7, 8])
+    assert api_loop.mann_whitney_p(*tied) == pytest.approx(0.02837271534602894)
+    assert api_loop.mann_whitney_p([1.0] * 4, [1.0] * 4) == 1.0
+    out = 'gpu state: L: Field "x" is not a valid field to query.\n'
+    assert api_loop.gpu_states(out) == {"L": {"raw": 'Field "x" is not a valid field to query.'}}
+    report = {"size": "L", "reps_ms": [1.0 + 0.01 * i for i in range(20)]}
+    assert (
+        api_loop.compare(report, {"size": "L", "reps_ms": [1.05 + 0.01 * i for i in range(20)]})["verdict"] == "overlap"
+    )
+    assert api_loop.compare(report, {"size": "XL", "reps_ms": report["reps_ms"]}) is None
+    assert api_loop.compare(report, {"size": "L", "ms": 1.0}) is None  # measured before the timed runs were kept
 
 
 def test_the_campaign_leaves_the_checkout_alone_and_prompts_from_the_base(
@@ -791,6 +836,15 @@ def test_rows_of_a_kernel_folder_hold_every_number_and_repeat_unchanged(
     texts = campaign_db.rows_of(cfg.results / "toy", settings, runner="me", texts=True)["prompt_texts"]
     assert {t["hash"] for t in texts} >= {calls[0]["system_hash"], calls[0]["shared_hash"]}
     assert [(m["label"], m["ms"], m["size"]) for m in rows["measurements"]] == [("report", 1.1, "L")]
+    m = rows["measurements"][0]
+    assert (m["n_reps"], m["median_ms"], m["ci_level"], m["driver"]) == (20, pytest.approx(1.1), 0.9586, "615.71.09")
+    assert len(m["reps_ms"]) == 20 and m["ci_low_ms"] < m["median_ms"] < m["ci_high_ms"]
+    assert (first["driver"], first["gpu_state"]["idle"]["power_limit_w"]) == ("615.71.09", 180.0)
+    assert rows["kernels"][0]["comparison"] is None  # no reference: toy has no hand-guided file
+    saved = cfg.results / "toy" / "report.json"  # a measurement saved before the timed runs were kept
+    saved.write_text(json.dumps({k: v for k, v in json.loads(saved.read_text()).items() if k in ("sha", "size", "ms")}))
+    again = campaign_db.rows_of(cfg.results / "toy", settings, runner="me")["measurements"][0]
+    assert (again["n_reps"], again["median_ms"]) == (20, pytest.approx(1.1))
     kernel = rows["kernels"][0]
     assert (kernel["status"], kernel["best_ms"], kernel["dwarf"], kernel["runner"]) == (
         "done",

@@ -20,7 +20,7 @@ live in the first runner's repository.
 Tables (one row per): ``campaigns`` (settings, with the run's version tag), ``kernels`` (queue status
 ``pending`` -> ``running`` -> ``done``, heartbeat, and the kernel's summary), ``iterations``,
 ``calls`` (LLM calls, with the reply), ``launches`` (each GPU kernel launch ncu profiled), ``measurements`` (the
-re-measurements at the report size), ``prompt_texts``. Views: ``kernel_results``, ``iteration_results``.
+re-measurements at the report size, with their timed runs and the median's confidence interval), ``prompt_texts``. Views: ``kernel_results``, ``iteration_results``.
 """
 
 import contextlib
@@ -108,6 +108,19 @@ ALTER TABLE {s}.kernels ADD COLUMN IF NOT EXISTS version text;
 ALTER TABLE {s}.kernels ADD COLUMN IF NOT EXISTS heartbeat_at timestamptz;
 ALTER TABLE {s}.iterations ADD COLUMN IF NOT EXISTS version text;
 UPDATE {s}.kernels SET status = 'running' WHERE status = 'claimed';
+ALTER TABLE {s}.kernels ADD COLUMN IF NOT EXISTS comparison jsonb;
+ALTER TABLE {s}.iterations ADD COLUMN IF NOT EXISTS driver text;
+ALTER TABLE {s}.iterations ADD COLUMN IF NOT EXISTS gpu_state jsonb;
+ALTER TABLE {s}.measurements ADD COLUMN IF NOT EXISTS timer text;
+ALTER TABLE {s}.measurements ADD COLUMN IF NOT EXISTS n_reps integer;
+ALTER TABLE {s}.measurements ADD COLUMN IF NOT EXISTS reps_ms jsonb;
+ALTER TABLE {s}.measurements ADD COLUMN IF NOT EXISTS median_ms double precision;
+ALTER TABLE {s}.measurements ADD COLUMN IF NOT EXISTS ci_low_ms double precision;
+ALTER TABLE {s}.measurements ADD COLUMN IF NOT EXISTS ci_high_ms double precision;
+ALTER TABLE {s}.measurements ADD COLUMN IF NOT EXISTS ci_level double precision;
+ALTER TABLE {s}.measurements ADD COLUMN IF NOT EXISTS host text;
+ALTER TABLE {s}.measurements ADD COLUMN IF NOT EXISTS driver text;
+ALTER TABLE {s}.measurements ADD COLUMN IF NOT EXISTS gpu_state jsonb;
 """
 
 VIEWS = """
@@ -116,7 +129,7 @@ SELECT i.campaign, i.version, i.kernel, k.dwarf, i.iteration, i.outcome, i.recor
        i.hypothesis, i.gpu_seconds, i.wall_seconds, i.llm_s, i.sync_s, i.static_tests_s, i.gpu_queue_s, i.gpu_job_s,
        i.ncu_kernel_ms, i.dram_read_mb, i.dram_write_mb, i.l2_mb, i.gflop, i.launch_count,
        c.calls, c.prompt_tokens, c.completion_tokens, c.reasoning_tokens, c.cached_tokens, c.truncated,
-       i.runner, i.host, i.sha
+       i.runner, i.host, i.sha, i.driver, i.gpu_state
 FROM {s}.iterations i
 LEFT JOIN {s}.kernels k USING (campaign, kernel)
 LEFT JOIN (
@@ -133,7 +146,15 @@ SELECT k.campaign, k.version, k.kernel, k.dwarf, k.status, k.runner, k.heartbeat
        r.size AS report_size, r.ms AS report_ms, o.ms AS reference_ms,
        CASE WHEN r.size = o.size THEN o.ms / NULLIF(r.ms, 0) END AS speedup_report_vs_reference,
        it.prompt_tokens, it.completion_tokens, it.reasoning_tokens, it.cached_tokens, it.llm_seconds,
-       it.gpu_seconds, it.wall_seconds
+       it.gpu_seconds, it.wall_seconds,
+       r.median_ms AS report_median_ms, r.ci_low_ms AS report_ci_low_ms, r.ci_high_ms AS report_ci_high_ms,
+       r.n_reps AS report_reps, o.median_ms AS reference_median_ms, o.ci_low_ms AS reference_ci_low_ms,
+       o.ci_high_ms AS reference_ci_high_ms, k.comparison->>'verdict' AS llm_vs_ours,
+       (k.comparison->>'speedup')::double precision AS speedup_llm_vs_ours,
+       (k.comparison->>'speedup_low')::double precision AS speedup_low,
+       (k.comparison->>'speedup_high')::double precision AS speedup_high,
+       (k.comparison->>'mann_whitney_p')::double precision AS mann_whitney_p,
+       r.host AS report_host, r.driver AS report_driver
 FROM {s}.kernels k
 LEFT JOIN (
     SELECT campaign, kernel, array_agg(outcome ORDER BY iteration) AS outcomes,
@@ -156,7 +177,18 @@ KEYS = {
     "measurements": ("campaign", "kernel", "label"),
     "prompt_texts": ("hash",),
 }
-JSON_COLUMNS = {"settings", "summary", "step_seconds", "roofline_cells", "ncu_params", "raw", "sampling"}
+JSON_COLUMNS = {
+    "settings",
+    "summary",
+    "step_seconds",
+    "roofline_cells",
+    "ncu_params",
+    "raw",
+    "sampling",
+    "comparison",
+    "gpu_state",
+    "reps_ms",
+}
 #: Settings two runners of one campaign must share (beside the base and the prompt hash).
 SHARED_SETTINGS = (
     "model",
@@ -274,7 +306,7 @@ def rows_of(
         r = json.loads(path.read_text())
         it, i = path.parent, int(r["iteration"])
         out = (it / "gpu.out").read_text() if (it / "gpu.out").exists() else ""
-        host, versions = HOST_LINE.search(out), VERSIONS_LINE.search(out)
+        host, versions, facts = HOST_LINE.search(out), VERSIONS_LINE.search(out), api_loop.job_facts(out)
         tm, cells = r.get("timings") or {}, r.get("roofline_cells") or {}
         ncu = r.get("ncu") or api_loop.ncu_summary(r.get("results") or []) or {}  # older records lack the summary
         flops = ncu.get("flops") or {}
@@ -317,6 +349,8 @@ def rows_of(
                 "torch": versions.group(1) if versions else None,
                 "cuda": versions.group(2) if versions else None,
                 "triton": versions.group(3) if versions else None,
+                "driver": facts.get("driver"),
+                "gpu_state": facts.get("gpu_state"),
                 "runner": r.get("runner") or runner,
                 "tools_sha": r.get("tools_sha") or settings.get("tools_sha"),
                 "started": r.get("started"),
@@ -394,9 +428,14 @@ def rows_of(
                 }
             )
     summary = read_json(kdir / "summary.json")
+    measured: dict[str, dict[str, Any]] = {}
     for label in ("report", "reference"):
         m = read_json(kdir / f"{label}.json") or (summary or {}).get(label)
+        out_path = kdir / f"{label}.gpu.out"
+        if m and out_path.exists():  # the timed runs and job facts, also for a measurement saved before they were kept
+            m = {**api_loop.report_samples(out_path.read_text()), **m}
         if m:
+            measured[label] = m
             rows["measurements"].append(
                 {
                     "campaign": campaign,
@@ -410,6 +449,16 @@ def rows_of(
                     "gpu_seconds": number(m.get("gpu_seconds")),
                     "error": m.get("error") or None,
                     "source": "campaign",
+                    "timer": m.get("timer"),
+                    "n_reps": m.get("n"),
+                    "reps_ms": m.get("reps_ms"),
+                    "median_ms": number(m.get("median_ms")),
+                    "ci_low_ms": number(m.get("ci_low_ms")),
+                    "ci_high_ms": number(m.get("ci_high_ms")),
+                    "ci_level": number(m.get("ci_level")),
+                    "host": m.get("host"),
+                    "driver": m.get("driver"),
+                    "gpu_state": m.get("gpu_state"),
                     "raw": m,
                 }
             )
@@ -428,6 +477,7 @@ def rows_of(
             "best_sha": (summary or {}).get("best_sha"),
             "iter1_ms": number((summary or {}).get("iter1_ms")),
             "best_ms": number((summary or {}).get("best_ms")),
+            "comparison": api_loop.compare(measured.get("report"), measured.get("reference")),
             "summary": summary,
         }
     )
@@ -655,22 +705,23 @@ class Database:
             cur.execute(
                 f"""
                 INSERT INTO {self.schema}.kernels (campaign, kernel, version, dwarf, status, runner, host, had_ours,
-                    best_iteration, best_sha, iter1_ms, best_ms, summary, finished_at, heartbeat_at)
+                    best_iteration, best_sha, iter1_ms, best_ms, summary, comparison, finished_at, heartbeat_at)
                 VALUES (%(campaign)s, %(kernel)s, %(version)s, %(dwarf)s, %(status)s, %(runner)s, %(host)s,
                     %(had_ours)s, %(best_iteration)s, %(best_sha)s, %(iter1_ms)s, %(best_ms)s, %(summary)s,
-                    CASE WHEN %(status)s = 'done' THEN now() END, now())
+                    %(comparison)s, CASE WHEN %(status)s = 'done' THEN now() END, now())
                 ON CONFLICT (campaign, kernel) DO UPDATE SET
                     dwarf = COALESCE(EXCLUDED.dwarf, kernels.dwarf), status = EXCLUDED.status,
                     runner = EXCLUDED.runner, host = EXCLUDED.host, had_ours = EXCLUDED.had_ours,
                     best_iteration = EXCLUDED.best_iteration, best_sha = EXCLUDED.best_sha,
                     iter1_ms = EXCLUDED.iter1_ms, best_ms = EXCLUDED.best_ms, summary = EXCLUDED.summary,
-                    finished_at = COALESCE(kernels.finished_at, EXCLUDED.finished_at),
+                    comparison = EXCLUDED.comparison, finished_at = COALESCE(kernels.finished_at, EXCLUDED.finished_at),
                     version = COALESCE(EXCLUDED.version, kernels.version), heartbeat_at = now()
                 """,
                 {
                     **kernel,
                     "host": self.host if kernel["runner"] else None,
                     "summary": Jsonb(kernel["summary"]) if kernel["summary"] else None,
+                    "comparison": Jsonb(kernel["comparison"]) if kernel["comparison"] else None,
                 },
             )
             for table in ("iterations", "calls", "launches", "measurements"):

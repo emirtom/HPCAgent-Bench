@@ -72,3 +72,7 @@ Since 2026-12-03 ([decisions/2026-12-03-experiment-best-of-10-vs-pipeline.md](de
 - The exact prompt text.
 - Side B's stop rules: the exact budget (do fix attempts count as measured versions?), the "close to the roofline"
   threshold (80% as in the second round?), and whether the 30% ncu-estimate gate still applies to later steps.
+- API campaign: repeat it over LLM seeds? Each kernel gets one sample of the model (temperature 0.7), so per-kernel
+  claims about the model are descriptive, and the report's confidence intervals cover run-to-run noise within one
+  job, not the model's variability or job-to-job differences (Hoefler and Belli, SC15). Options: a second campaign
+  with other seeds on all or some kernels, or repeated report jobs; each costs GPU hours. For the group to decide.

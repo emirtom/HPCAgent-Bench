@@ -20,5 +20,10 @@ Before running anything:
 3. A run lasts hours: start it in the background (or ask the user to start it in a terminal that stays open, with
    `caffeinate -i` on a Mac), and report from `campaign.log` instead of waiting on it.
 
+For results, query the database as the guide's "Look at the results" shows, and follow its "How we measure"
+section: report the report medians with their confidence intervals, compare to our files by `llm_vs_ours` (not by
+a bare ratio), add up costs, and never average ratios or percentages. Treat `best_ms` and the best-vs-iteration-1
+speedup as descriptive (chosen as the best of five).
+
 Never pass setting flags when joining, never use `--force` on a shared campaign, and commit or push nothing unless
 the user asks.

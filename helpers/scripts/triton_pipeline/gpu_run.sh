@@ -16,7 +16,9 @@
 #   preset:<P>[:<dtype>] any harness preset (dtype defaults to fp32-if-allowed), e.g. preset:M, preset:S:bf16
 #   report:<P>:<run>     the report measurement of docs/sample_sc_triton.md: run-framework at preset P with -r 20
 #                        (1 warm-up + 20 timed calls), recorded under canon run <run> in $PIPELINE_ROOT/pipeline/canon.db,
-#                        the database `hpcagent-bench plot kernel-speedups` and `compare` read beside the CPU baseline
+#                        the database `hpcagent-bench plot kernel-speedups` and `compare` read beside the CPU baseline;
+#                        then prints that canon row as one "CANON {...}" line: the 20 CUDA-event times (reps_ms) its
+#                        median is taken over, so the API campaign keeps them with a confidence interval
 #   probe:<P>            probe.py timing at preset P (after JIT and autotune), CUDA events, median of 20
 #   ncu:<P>              probe.py under Nsight Compute, one call: executed FLOPs, DRAM and L2 bytes, kernel time
 #                        (the hardware roofline; roofline.py report places each version on it)
@@ -25,6 +27,8 @@
 #                        prints ncu_digest.py's tuning digest: occupancy limiter, stall reasons, ncu's rules with
 #                        estimated speedups, and the Triton source lines with the most stalls
 #
+# After each timed harness step, a "gpu state: <step>: ..." line records the GPU's clocks, power, temperature and
+# throttle reasons as nvidia-smi reports them (clocks are not locked: the GPU runs at its own boost clocks).
 # The revision check runs first and nothing is measured unless HEAD == expected SHA, the tree is clean, the
 # kernel's _triton.py exists and the GPU is an RTX 5060 Ti. The grading sandbox is disabled for harness steps
 # because the node's AppArmor policy (kernel.apparmor_restrict_unprivileged_userns=1) blocks user namespaces;
@@ -49,7 +53,8 @@ KFILE=$( [ -n "$KDIR" ] && find "$KDIR" -maxdepth 1 -name "*_triton.py" | head -
 HEAD_SHA=$(git rev-parse HEAD)
 STATUS=$(git status --porcelain)
 GPU=$(nvidia-smi --query-gpu=name,driver_version,compute_cap --format=csv,noheader | head -1)
-echo "job start: $(date +%s)"  # the API campaign subtracts its submit time: the queue wait
+JOB_T0=$(date +%s)
+echo "job start: $JOB_T0"  # the API campaign subtracts its submit time: the queue wait
 echo "== revision check"
 echo "host: $(hostname)  gpu: $GPU  CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-}"
 echo "path: $(pwd -P)"
@@ -65,6 +70,13 @@ echo "REVISION CHECK OK"
 PY=.venv/bin/python
 $PY -c "import torch, triton; print('torch', torch.__version__, 'cuda', torch.version.cuda, 'triton', triton.__version__)"
 
+GPU_STATE=clocks.sm,clocks.max.sm,clocks.mem,clocks.max.mem,power.draw,power.limit,temperature.gpu,persistence_mode,compute_mode,clocks_event_reasons.active
+gpu_state() {  # gpu_state <label>: one line, never fails the job
+  echo "gpu state: $1: $(nvidia-smi --query-gpu=$GPU_STATE --format=csv,noheader 2>&1 | head -1)"
+}
+echo "gpu state fields: $GPU_STATE"
+gpu_state idle
+
 harness() {  # harness <framework> <preset> <dtype> [extra]
   local f=$1 p=$2 d=$3; shift 3
   local pa=(-p "$p"); [ "$p" = fuzzed ] && pa=()
@@ -75,6 +87,7 @@ harness() {  # harness <framework> <preset> <dtype> [extra]
   [ ${PIPESTATUS[0]:-0} = 124 ] || [ $((SECONDS - start)) -ge "${STEP_TIMEOUT:-240}" ] \
     && log="$log"$'\n'"ERROR: step TIMEOUT after ${STEP_TIMEOUT:-240}s"
   echo "step wall time: $((SECONDS - start))s"
+  gpu_state "$p"
   echo "$log" | grep -e "validation" -e "median" -e "FAIL" -e "SUCCESS" -e "rror" | cut -c1-400 | tail -12
   local row
   row=$($PY "$HERE/parse_harness.py" "$KERNEL" "$EXPECT" "$p" "$d" "$f" <<<"$log")
@@ -113,7 +126,22 @@ for step in "$@"; do
     report:*)
       IFS=: read -r _ p run <<<"$step"
       harness triton "$p" "$DT" -r 20 --canon-db "$PIPELINE_ROOT/pipeline/canon.db" --canon-run "${run:?report:<P>:<run>}" \
-        || break ;;
+        || break
+      # The row this job wrote (ts_ms after the job started): the timed runs behind its median.
+      $PY - "$PIPELINE_ROOT/pipeline/canon.db" "$run" "$KERNEL" "$p" "$JOB_T0" <<'PYEOF' || echo "CANON ERROR: no row"
+import json, sqlite3, sys
+db, run, kernel, preset, t0 = sys.argv[1:]
+row = sqlite3.connect(f"file:{db}?mode=ro", uri=True).execute(
+    'SELECT median_ms, reps_ms, node, gpu, ts_ms, datatype FROM canon WHERE run = ? AND kernel = ? AND preset = ? '
+    'AND "column" = ? AND ts_ms >= ? ORDER BY ts_ms DESC LIMIT 1', (run, kernel, preset, "triton", int(t0) * 1000)
+).fetchone()
+if row is None:
+    sys.exit(1)
+keys = ("median_ms", "node", "gpu", "ts_ms", "datatype")
+print("CANON " + json.dumps({"run": run, "kernel": kernel, "preset": preset, "timer": "cuda_events",
+                             **dict(zip(keys, (row[0], *row[2:]))), "reps_ms": json.loads(row[1] or "[]")}))
+PYEOF
+      ;;
     probe:*) $PY "$HERE/probe.py" "$KERNEL" "${step#probe:}" --dtype "$DT" --sha "$EXPECT" ;;
     ncu-full:*)
       P=${step#ncu-full:}

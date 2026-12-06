@@ -42,10 +42,12 @@ import dataclasses
 import datetime
 import hashlib
 import json
+import math
 import os
 import pathlib
 import re
 import shlex
+import statistics
 import subprocess
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -303,6 +305,150 @@ def step_seconds(output: str) -> dict[str, int]:
     seconds = {step: int(n) for step, n in STEP_WALL.findall(output)}
     seconds.update({step: int(n) for step, n in STEP_DONE.findall(output)})
     return seconds
+
+
+# -- the report measurement's statistics (Hoefler & Belli, SC15: medians with nonparametric intervals) -------------
+
+CANON_LINE = re.compile(r"^CANON (\{.*\})$", re.M)
+GPU_LINE = re.compile(r"^host: (\S+)\s+gpu: ([^,]+), ([^,]+), (\S+)", re.M)
+GPU_STATE_LINE = re.compile(r"^gpu state: ([^:]+): (.*)$", re.M)
+#: gpu_run.sh's GPU_STATE query, in order.
+GPU_STATE_FIELDS = (
+    "sm_mhz",
+    "max_sm_mhz",
+    "mem_mhz",
+    "max_mem_mhz",
+    "power_w",
+    "power_limit_w",
+    "temperature_c",
+    "persistence_mode",
+    "compute_mode",
+    "throttle_reasons",
+)
+#: The report's confidence intervals cover the median with at least this probability.
+CI_LEVEL = 0.95
+#: No interval from fewer samples (with 5 or fewer, no pair of order statistics reaches 95 %).
+MIN_REPS = 6
+
+
+def median_ci(reps: Sequence[float], level: float = CI_LEVEL) -> dict[str, Any] | None:
+    """The median of ``reps`` and a distribution-free confidence interval for it (no normality assumed): the order
+    statistics x(k) and x(n+1-k), with k the largest rank whose binomial(n, 1/2) tail P(X <= k-1) is at most
+    (1 - level) / 2. ``ci_level`` is the interval's exact coverage, at least ``level``: ranks 6 and 15 of 20 cover
+    the median with probability 0.959. None with fewer than :data:`MIN_REPS` samples."""
+    xs = sorted(float(x) for x in reps)
+    n = len(xs)
+    if n < MIN_REPS:
+        return None
+
+    def tail(k: int) -> float:  # P(X <= k - 1) for X ~ binomial(n, 1/2)
+        return sum(math.comb(n, i) for i in range(k)) / 2**n
+
+    k = max((k for k in range(1, n // 2 + 1) if tail(k) <= (1 - level) / 2), default=0)
+    if not k:
+        return None
+    return {
+        "n": n,
+        "median_ms": statistics.median(xs),
+        "ci_low_ms": xs[k - 1],
+        "ci_high_ms": xs[n - k],
+        "ci_level": round(1 - 2 * tail(k), 4),
+    }
+
+
+def mann_whitney_p(a: Sequence[float], b: Sequence[float]) -> float | None:
+    """The two-sided p-value of the Mann-Whitney U test that ``a`` and ``b`` come from one distribution: the normal
+    approximation with tie and continuity corrections (good from about 10 samples a side). None if a side is
+    empty."""
+    n1, n2 = len(a), len(b)
+    if not n1 or not n2:
+        return None
+    pooled = sorted([(float(x), 0) for x in a] + [(float(x), 1) for x in b])
+    rank_sum, ties, i = 0.0, 0.0, 0
+    while i < len(pooled):
+        j = i
+        while j + 1 < len(pooled) and pooled[j + 1][0] == pooled[i][0]:
+            j += 1
+        rank_sum += (i + j + 2) / 2 * sum(1 for _, g in pooled[i : j + 1] if g == 0)
+        ties += (j - i + 1) ** 3 - (j - i + 1)
+        i = j + 1
+    u = rank_sum - n1 * (n1 + 1) / 2
+    n = n1 + n2
+    variance = n1 * n2 / 12 * ((n + 1) - ties / (n * (n - 1)))
+    if variance <= 0:
+        return 1.0
+    z = max(0.0, abs(u - n1 * n2 / 2) - 0.5) / math.sqrt(variance)
+    return min(1.0, math.erfc(z / math.sqrt(2)))
+
+
+def gpu_states(output: str) -> dict[str, dict[str, Any]]:
+    """gpu_run.sh's ``gpu state: <step>: ...`` lines by step (``idle`` before the first one): clocks, power,
+    temperature, persistence and compute mode, throttle reasons. A line nvidia-smi refused keeps its text."""
+    states: dict[str, dict[str, Any]] = {}
+    for label, line in GPU_STATE_LINE.findall(output):
+        values = [v.strip() for v in line.split(",")]
+        if len(values) != len(GPU_STATE_FIELDS):
+            states[label] = {"raw": line.strip()[:200]}
+            continue
+        parsed: dict[str, Any] = {}
+        for name, value in zip(GPU_STATE_FIELDS, values, strict=True):
+            hit = re.fullmatch(r"(-?\d+(?:\.\d+)?)(?: (?:MHz|W))?", value)
+            parsed[name] = float(hit.group(1)) if hit else value
+        states[label] = parsed
+    return states
+
+
+def job_facts(output: str) -> dict[str, Any]:
+    """The node, GPU, driver and GPU states a GPU job's output names (empty where it names none)."""
+    facts: dict[str, Any] = {}
+    if hit := GPU_LINE.search(output):
+        facts.update(host=hit.group(1), gpu=hit.group(2).strip(), driver=hit.group(3).strip())
+    if states := gpu_states(output):
+        facts["gpu_state"] = states
+    return facts
+
+
+def report_samples(output: str) -> dict[str, Any]:
+    """What a report job's output holds beyond its printed median: the job's facts (:func:`job_facts`) and, from the
+    canon row it wrote (gpu_run.sh's ``CANON`` line), the timed runs (CUDA events) with their median and confidence
+    interval (:func:`median_ci`)."""
+    found = job_facts(output)
+    rows = [json.loads(line) for line in CANON_LINE.findall(output)]
+    reps = [float(x) for x in (rows[-1].get("reps_ms") or [])] if rows else []
+    if reps:
+        found.update(timer=rows[-1].get("timer", "cuda_events"), reps_ms=reps, **(median_ci(reps) or {}))
+    return found
+
+
+def compare(report: Mapping[str, Any] | None, reference: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """The LLM's best kernel (``report``) against our hand-guided file (``reference``), each measured in its own
+    fresh job at the report size. The verdict is ``llm_faster`` or ``ours_faster`` when the two medians' confidence
+    intervals do not overlap, else ``overlap``; beside it the Mann-Whitney p-value and the speedup of the LLM's kernel
+    (reference median / report median) with the bounds the intervals' ends give. Both rest on the timed runs inside
+    one job each: they say how sure the ranking is against run-to-run noise, not against another job, node or LLM
+    sample. None unless both have timed runs at the same size."""
+    if not report or not reference or report.get("size") != reference.get("size"):
+        return None
+    a, b = report.get("reps_ms") or [], reference.get("reps_ms") or []
+    ra, rb = median_ci(a), median_ci(b)
+    if not ra or not rb:
+        return None
+    if ra["ci_high_ms"] < rb["ci_low_ms"]:
+        verdict = "llm_faster"
+    elif ra["ci_low_ms"] > rb["ci_high_ms"]:
+        verdict = "ours_faster"
+    else:
+        verdict = "overlap"
+    return {
+        "verdict": verdict,
+        "speedup": rb["median_ms"] / ra["median_ms"],
+        "speedup_low": rb["ci_low_ms"] / ra["ci_high_ms"],
+        "speedup_high": rb["ci_high_ms"] / ra["ci_low_ms"],
+        "mann_whitney_p": mann_whitney_p(a, b),
+        "ci_level": min(ra["ci_level"], rb["ci_level"]),
+        "same_node": bool(report.get("host")) and report.get("host") == reference.get("host"),
+        "same_driver": bool(report.get("driver")) and report.get("driver") == reference.get("driver"),
+    }
 
 
 def ncu_summary(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -776,6 +922,9 @@ class Runner:
             saved = dict(json.loads(path.read_text()))
             if (saved.get("sha"), saved.get("size"), saved.get("canon_run")) == (sha, size, run):
                 self.note(f"{self.kernel.name}: reusing the saved {label} measurement")
+                out_path = self.dir / f"{label}.gpu.out"
+                if "reps_ms" not in saved and out_path.exists():  # saved before the timed runs were kept
+                    saved = {**report_samples(out_path.read_text()), **saved}
                 return saved
         self.timings = {}
         self.sync(sha)
@@ -792,6 +941,9 @@ class Runner:
             "gpu_seconds": round(seconds),
             "step_seconds": step_seconds(out),
             "timings": self.take_timings(),
+            # The canon row's timed runs: median_ms is their median (CUDA events), ms the harness's printed median
+            # (host timer around each synchronized call), the number the iterations rank by.
+            **(report_samples(out) if outcome == "ok" else job_facts(out)),
         }
         write_json(path, measured)
         self.saved()
@@ -847,6 +999,7 @@ class Runner:
             "best_roof_pct": best.get("roof_pct") if best else None,
             "report": report,
             "reference": reference,
+            "comparison": compare(report, reference),
             "prompt_tokens": sum(c["prompt_tokens"] for r in done for c in r["calls"]),
             "completion_tokens": sum(c["completion_tokens"] for r in done for c in r["calls"]),
             "reasoning_tokens": sum(c.get("reasoning_tokens") or 0 for r in done for c in r["calls"]),
@@ -981,10 +1134,22 @@ def write_log(
         for label in ("report", "reference"):
             m = summary.get(label)
             if m:
+                ci = (
+                    f"; median of {m['n']} CUDA-event runs {fmt_ms(m.get('median_ms'))} ms, "
+                    f"{m['ci_level']:.1%} CI {fmt_ms(m.get('ci_low_ms'))}-{fmt_ms(m.get('ci_high_ms'))} ms"
+                    if m.get("n")
+                    else ""
+                )
                 lines.append(
                     f"- **{label.capitalize()} ({m.get('canon_run')}):** {m.get('outcome')}, {m.get('size')} "
-                    f"{fmt_ms(m.get('ms'))} ms, {m.get('gpu_seconds')} s of GPU job"
+                    f"{fmt_ms(m.get('ms'))} ms{ci}, {m.get('gpu_seconds')} s of GPU job"
                 )
+        if c := summary.get("comparison"):
+            lines.append(
+                f"- **LLM vs ours:** {c['verdict']}, speedup {c['speedup']:.2f}x "
+                f"({c['speedup_low']:.2f}-{c['speedup_high']:.2f} from the intervals), Mann-Whitney p "
+                f"{c['mann_whitney_p']:.2g} (runs within one job each)"
+            )
         # Summaries written before the logging (the trial of 2026-12-06) lack some totals: count them from the records.
         calls = summary.get("llm_calls") or sum(len(r.get("calls") or []) for r in done)
         wall = summary.get("wall_seconds") or round(sum(r.get("wall_seconds") or 0 for r in done)) or "-"

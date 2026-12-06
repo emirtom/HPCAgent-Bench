@@ -91,3 +91,21 @@ feedback works and where it fails, by dwarf and by bottleneck, before the pipeli
   minutes, so 3 hours never catches a live run. The version tag (`--version`, `v1` from 2026-12-06) is recorded on
   the campaign, kernel and iteration rows, so the analysis can compare pipeline versions in one database; a new
   prompt, tool set or setting is a new campaign with the next tag. Asked for by emirtom.
+- **The report keeps its 20 timed runs, with a confidence interval, and LLM-vs-ours is decided by intervals, not a
+  ratio** (checked against Hoefler and Belli, "Scientific Benchmarking of Parallel Computing Systems", SC15). The
+  report step prints the canon row it wrote (`CANON` line: the 20 CUDA-event times), so the folder, `report.json`
+  and Neon keep them, with the median and a distribution-free interval (6th and 15th of 20 sorted times, coverage
+  0.959). The comparison with our hand-guided file is `llm_faster`/`ours_faster` only when the two intervals do not
+  overlap, beside a Mann-Whitney p-value and the speedup with the intervals' bounds. Every job prints `gpu state`
+  lines (clocks, power, temperature, throttle reasons) and the driver is stored. The guide's "How we measure" is the
+  methods note, and its SQL no longer averages % of roof. Why: the paper asks for nonparametric intervals for
+  nondeterministic times, sound comparisons, a documented setup and no averaged ratios. Found on the way: the
+  harness's printed median (`report_ms`, and every iteration's L median) is the host clock's upper-middle value,
+  while canon's median is the CUDA-event median of the same calls (20.47 vs 20.38 ms for trial1's hotspot); the
+  results now use the CUDA-event median and label the printed one. `ds-flash-1` stays `v1`: its prompt hash is
+  unchanged and no report had been measured under the old code. Repeating the campaign over LLM seeds is left to
+  the group (STATUS, open questions). Checked on the cluster (campaign `trial3`, version `trial`, jacobi_1d, one
+  iteration, 2026-12-07): the LLM's kernel failed validation, our file's reference job kept its 20 CUDA-event times
+  (median 37.263 ms, interval 37.255-37.281 ms; printed host-clock median 37.342 ms), and the `gpu state` lines
+  parsed (SM 2565 of 3090 MHz after the timed step); all of it reached Neon. The comparison itself ran only in the
+  tests (no ok kernel in the check). Asked for by emirtom.

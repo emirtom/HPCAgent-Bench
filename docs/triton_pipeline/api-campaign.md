@@ -24,8 +24,9 @@ work, which runs on your student-cluster account. For each kernel, in sequence:
 7. **Roofline**: where the kernel sits against the RTX 5060 Ti's DRAM, L2 and compute roofs.
 8. **Save and upload.** The iteration is written to the campaign folder and uploaded to the database. Then the
    next iteration starts at step 2.
-9. **After five attempts**, the best kernel is measured once more in a fresh job (the course's protocol at L), and
-   the kernel is marked `done` with its results.
+9. **After five attempts**, the best kernel is measured once more in a fresh job (the course's protocol at L: 20
+   timed runs, their median and its confidence interval). For the 14 kernels that have our hand-guided file, that
+   file is measured the same way and compared. Then the kernel is marked `done` with its results.
 
 Up to three kernels run at a time (`--workers`, at most 3: the cluster takes three submitted jobs per student and
 runs one). The other workers make their LLM calls while one job runs. One iteration takes about 5 to 10 minutes;
@@ -46,8 +47,9 @@ one kernel takes 30 to 45 minutes.
 
    Run `ssh-copy-id student-cluster` once (it asks for your cluster password; the user types it, never the agent).
    After that, `ssh student-cluster true` must succeed without a prompt.
-2. **Your machine.** macOS or Linux (on Windows, WSL), with `git` and [uv](https://docs.astral.sh/uv/). Keep it
-   awake and online during a run (on a Mac, run under `caffeinate -i`).
+2. **Your machine.** macOS or Linux (on Windows, WSL), with `git` and [uv](https://docs.astral.sh/uv/) (install
+   it with `curl -LsSf https://astral.sh/uv/install.sh | sh`, or `brew install uv`). uv fetches Python 3.12 and the
+   database driver itself. Keep the machine awake and online during a run (on a Mac, run under `caffeinate -i`).
 3. **The code.** Clone the fork `emirtom/HPCAgent-Bench` from GitHub, then run `git checkout justus/api-automization`
    in it.
    Use the commit the campaign was started from: if yours builds another prompt, `run` refuses and names the commit.
@@ -64,7 +66,8 @@ one kernel takes 30 to 45 minutes.
    The file is git-ignored. Agents: never print, echo, paste or commit its values. Check a value is there with
    `grep -c '^CAMPAIGN_DATABASE_URL=.' keys.env`, not by reading the file.
 6. **Cluster tools.** From the repository root, run `bash helpers/scripts/triton_pipeline/deploy_tools.sh` once
-   (again after pulling changes to the tools).
+   (again after pulling changes to the tools). It makes your folders under `PIPELINE_ROOT` (tools, ledger, ncu
+   reports, checkouts), installs uv there if it is missing, and copies the cluster-side scripts.
 7. **Check all three connections** (it prints no secret and changes nothing):
 
    ```bash
@@ -83,7 +86,8 @@ one kernel takes 30 to 45 minutes.
    campaign's model, ssh, a missing `dphpc` account, or old cluster tools (step 6).
 8. **GPU smoke test.** From the repository root, set `T=helpers/scripts/triton_pipeline`, then run
    `bash $T/sync.sh . smoke` and `bash $T/gpu.sh smoke $(git rev-parse HEAD) jacobi_1d S`. The output must include
-   `REVISION CHECK OK` and `validation: SUCCESS`.
+   `REVISION CHECK OK` and `validation: SUCCESS`. The first sync takes a few minutes: it copies the repository to
+   your scratch folder and installs torch and Triton into uv's cache there. Each worker's checkout reuses that cache.
 
 ## Join a running campaign
 
@@ -128,6 +132,14 @@ To run a particular set of kernels, start a separate campaign with its own name 
   iteration 1 elsewhere):
   `uv run --no-project --python 3.12 helpers/scripts/triton_pipeline/api_campaign.py release --campaign <campaign>`.
 
+## When the tools change
+
+The owner says when the campaign's tools commit changes (a fix to the tools that keeps the prompt). Then everyone:
+pauses, runs `git pull`, reruns `deploy_tools.sh` and `check`, and resumes with the same command. If the prompt
+changed, `run` refuses with "these tools build another prompt": that is a new campaign with the next version tag.
+Pull promptly: clients on different commits recreate the database's views in turn, so one of them always has the
+older columns.
+
 ## Rules for agents
 
 - Run one `run` per person at a time, and never two with the same `CAMPAIGN_RUNNER`.
@@ -160,15 +172,70 @@ Every iteration, call, profiled launch and re-measurement is in the database (sc
 (`psql "$CAMPAIGN_DATABASE_URL"`, the Neon console's SQL editor, or psycopg):
 
 ```sql
-SELECT kernel, status, runner, outcomes, best_ms, report_ms, completion_tokens, gpu_seconds
+SELECT kernel, status, runner, outcomes, best_ms, report_median_ms, report_ci_low_ms, report_ci_high_ms,
+       completion_tokens, gpu_seconds
 FROM campaign.kernel_results WHERE version = 'v1' ORDER BY kernel;
 
-SELECT dwarf, avg((outcome = 'ok')::int) AS ok_rate, avg(roof_pct) AS roof_pct, sum(gpu_seconds) / 3600 AS gpu_hours
-FROM campaign.iteration_results WHERE campaign = '<campaign>' GROUP BY dwarf ORDER BY ok_rate;
+-- The LLM's best kernel against our hand-guided file (the 14 kernels that have one):
+SELECT kernel, report_median_ms, reference_median_ms, llm_vs_ours, speedup_llm_vs_ours, speedup_low, speedup_high,
+       mann_whitney_p
+FROM campaign.kernel_results WHERE version = 'v1' AND llm_vs_ours IS NOT NULL ORDER BY kernel;
+
+-- Per dwarf: the share of ok iterations, the median % of roof (a ratio: never averaged) and the GPU hours (a cost:
+-- summed).
+SELECT dwarf, count(*) FILTER (WHERE outcome = 'ok') * 1.0 / count(*) AS ok_share,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY roof_pct) AS median_roof_pct,
+       sum(gpu_seconds) / 3600 AS gpu_hours
+FROM campaign.iteration_results WHERE campaign = '<campaign>' GROUP BY dwarf ORDER BY ok_share;
 ```
+
+Summarize the way [How we measure](#how-we-measure) says: add up costs (tokens, seconds, GPU hours); give medians and
+the spread of rates, percentages and speedups, never their arithmetic mean; and say so where a geometric mean of
+speedups is used, with every kernel's speedup beside it.
 
 `api_campaign.py summarize --campaign <campaign>` also writes `summary.csv` and `iterations.csv` from your own
 folder.
+
+## How we measure
+
+The setup and the statistics, following Hoefler and Belli, "Scientific Benchmarking of Parallel Computing Systems"
+(SC15). Cite this section with the results.
+
+- **Machine.** One NVIDIA GeForce RTX 5060 Ti per job on the student cluster, held by the job alone (Slurm,
+  `--gpus 5060ti:1`). Every job prints and the database keeps the node, the GPU, the driver, the torch, CUDA and
+  Triton versions, and `gpu state` lines: SM and memory clocks with their maxima, power draw and limit, temperature,
+  persistence and compute mode, and throttle reasons, once idle and after each timed step. Clocks are not locked (no
+  root on the cluster): the GPU runs at its own boost clocks, and the state lines show what they were.
+- **Inputs and correctness.** The harness's fixed-seed inputs at preset L, the same for every version of a kernel.
+  Precision is fp32-if-allowed (float32 where the kernel's manifest allows it, else float64). Each measurement
+  validates against the NumPy reference on the first call and on a later call.
+- **Timer.** Each timed call is synchronized before and after. The harness records two series: the host clock around
+  the call (`perf_counter`) and CUDA events (device time). One untimed warm-up call comes first (it runs Triton's
+  autotuning). Calls follow each other with no cache flush, so caches are warm.
+- **Iterations (selection only).** Each iteration validates at S (3 timed calls) and times at L (10 timed calls). Its
+  L median is the host-clock series' middle value; it ranks the five attempts and feeds the next prompt. It is
+  descriptive: `best_ms` and `speedup_best_vs_iter1` are that series, chosen as the best of five, so they favor the
+  winner.
+- **Report (the result).** The best kernel is measured again in a fresh job: 1 warm-up and 20 timed calls
+  (`run-framework -r 20`). The result is the median of the 20 CUDA-event times (`report_median_ms`), with a
+  distribution-free confidence interval for the median (`report_ci_low_ms` to `report_ci_high_ms`: the 6th and 15th
+  of the 20 sorted times, which cover the median with probability 0.959; no normality assumed). The 20 times are kept
+  (`measurements.reps_ms`). `report_ms` is the harness's printed host-clock median, kept for the older trials.
+- **Ours vs the LLM's.** For the 14 kernels with our hand-guided file, that file (at the campaign's base commit) is
+  measured the same way in its own fresh job. `llm_vs_ours` is `llm_faster` or `ours_faster` when the two
+  intervals do not overlap, else `overlap`. `mann_whitney_p` is the two-sided Mann-Whitney U test on the two sets of
+  20 times, and `speedup_llm_vs_ours` is our median over the LLM's, with the bounds the intervals give. These capture
+  the run-to-run noise within one job each, not a difference between jobs or nodes (`same_node` and `same_driver` in
+  `kernels.comparison` say whether the two jobs matched). Every speedup names its base: our file, or iteration 1,
+  with both absolute times beside it.
+- **Profiles.** Nsight Compute runs on one call after JIT and autotuning, with `--clock-control none` (the GPU's own
+  clocks, as in timing) and `--cache-control all` (caches flushed before each kernel, unlike the warm-cache timing).
+  The roofline places each version against the DRAM, L2 and compute peaks `peaks.py` measured on this GPU, so every
+  kernel's % of roof is against a measured upper bound.
+- **The model's variability.** Each kernel gets one sample of the model (temperature 0.7, a fixed seed per kernel
+  and iteration that the platform may ignore). Claims about the model are therefore descriptive, per kernel. Whether
+  to repeat campaigns over seeds is an open question for the group.
+- **Reporting.** Report every kernel in the campaign, failures included, or say why a subset is shown.
 
 ## Start a new campaign (owner)
 
