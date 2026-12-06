@@ -1,6 +1,6 @@
 # parse_harness.py recorded a failed comparison under HPCAgent-Bench 1.0.5 as UNVALIDATED, and a failed later call as SUCCESS
 
-Status: resolved on 2026-12-06 (branch `emirtom/api-campaign`); needs `deploy_tools.sh` on each person's cluster folder
+Status: resolved on 2026-12-06 (branch `justus/api-automization`, not yet on `main`); needs `deploy_tools.sh` on each person's cluster folder
 
 - **What happens:** with `-e` (ignore errors), 1.0.5 prints a failed comparison as
   `Triton - default: vs auto: T: numeric mismatch: ...` and never `VALIDATION FAILED`, so `parse_harness.py` found

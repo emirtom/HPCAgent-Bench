@@ -4,11 +4,11 @@ Date: 2026-12-06
 
 `helpers/scripts/triton_pipeline/api_campaign.py` (with `api_loop.py`, built on 2026-12-05-llm-provider-layer.md)
 gives one model every kernel the student cluster can run today and collects the results for an analysis across
-kernels. It is a study, not a batch: the tools are on `main`, but the kernels it writes stay in the campaign folder
-and under `refs/campaign/`, and are not ours until a batch reviews them. Who: emirtom. Why: one setting over about 100 kernels shows where
-one-shot generation with profiler feedback works and where it fails, by dwarf and by bottleneck, before the
-pipeline is final (Emre's decision of 2026-12-04 to improve the pipeline before automating it, on
-branch `emre/improve-pipeline`).
+kernels. It is a study, not a batch: the tools stay on branch `justus/api-automization`, not `main` (2026-12-06),
+and the kernels it writes stay in the campaign folder and under `refs/campaign/`, and are not ours until a batch
+reviews them. Who: emirtom. Why: one setting over about 100 kernels shows where one-shot generation with profiler
+feedback works and where it fails, by dwarf and by bottleneck, before the pipeline is final (Emre's decision of
+2026-12-04 to improve the pipeline before automating it, on branch `emre/improve-pipeline`).
 
 - **Five iterations, one cluster run each.** Every call is one-shot; between calls plain code adds all the analysis
   of the earlier runs (medians, roofline row, ncu digest, error logs, the history of hypotheses) to the next prompt.
