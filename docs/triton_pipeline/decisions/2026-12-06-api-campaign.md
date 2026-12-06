@@ -41,6 +41,9 @@ branch `emre/improve-pipeline`).
   at L. Why: the protocol reports at L against a baseline at L, so XL would also need an XL baseline; and M fits in
   the 32 MiB L2 for 23 kernels while L does not, so tuning at M can mislead. The timing jobs of 2026-12-06 put the
   campaign at about 12.4 GPU hours of 200 (about 79 s per iteration, 105 kernels times 5
-  iterations, plus 0.9 h for the report runs). The pilot's first two hotspot iterations took 116 s and 35 s of GPU
-  job and about 6 minutes of LLM each (49.7K and 46.9K completion tokens at effort `low`); at 116 s per iteration the
-  campaign is about 17 to 18 GPU hours and, with three workers, about 30 hours of wall time, set by the LLM calls.
+  iterations, plus 0.9 h for the report runs). The pilot (campaign `trial1`, hotspot, 2026-12-06) took 371 s of GPU
+  job over five iterations plus 33 s for the report, 44 minutes in all, and 30 minutes of LLM calls (242K completion
+  tokens at effort `low`, one reply at 67.7K of the 80K budget). A failed attempt stops after S, so its job is short.
+  If hotspot is typical, the campaign is about 12 GPU hours (18 if every iteration passes) and, with three workers,
+  about a day of wall time, set by the LLM calls. Result: 21.15 ms at iteration 1, 20.47 ms reported (92% of the
+  DRAM roof from the start); both temporal-blocking attempts failed validation.

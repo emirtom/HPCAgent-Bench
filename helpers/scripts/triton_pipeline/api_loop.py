@@ -886,14 +886,16 @@ def write_log(
                     f"- **{label.capitalize()} ({m.get('canon_run')}):** {m.get('outcome')}, {m.get('size')} "
                     f"{fmt_ms(m.get('ms'))} ms, {m.get('gpu_seconds')} s of GPU job"
                 )
+        # Summaries written before the logging (the trial of 2026-12-06) lack some totals: count them from the records.
+        calls = summary.get("llm_calls") or sum(len(r.get("calls") or []) for r in done)
+        wall = summary.get("wall_seconds") or round(sum(r.get("wall_seconds") or 0 for r in done)) or "-"
         lines.append(
-            f"- **Totals:** {summary.get('llm_calls')} calls, {summary.get('prompt_tokens')} prompt and "
+            f"- **Totals:** {calls} calls, {summary.get('prompt_tokens')} prompt and "
             f"{summary.get('completion_tokens')} completion tokens, LLM {summary.get('llm_seconds')} s, GPU "
-            f"{summary.get('gpu_seconds')} s, wall {summary.get('wall_seconds')} s"
+            f"{summary.get('gpu_seconds')} s, wall {wall} s"
         )
-        lines.append(
-            "- **Time by phase (s):** " + ", ".join(f"{k} {v}" for k, v in (summary.get("timings") or {}).items())
-        )
+        if summary.get("timings"):
+            lines.append("- **Time by phase (s):** " + ", ".join(f"{k} {v}" for k, v in summary["timings"].items()))
     (folder / "log.md").write_text("\n".join(lines) + "\n")
 
 

@@ -57,8 +57,8 @@ Since 2026-12-03 ([decisions/2026-12-03-experiment-best-of-10-vs-pipeline.md](de
 - **API campaign**, emirtom ([decisions/2026-12-06-api-campaign.md](decisions/2026-12-06-api-campaign.md)): one
   model, five iterations fed with the roofline and ncu digest, on the 105 kernels the student cluster can run, timed
   at L and logged per iteration (tokens, time per phase, ncu); a study for the analysis workstream, not a batch, and
-  no part of the pipeline Emre is improving. Pilot on hotspot started 2026-12-06; the full run is about 17 to 18 of
-  emirtom's 200 GPU hours.
+  no part of the pipeline Emre is improving. Pilot on hotspot done 2026-12-06; the full run is about 12 to 18 of
+  emirtom's 200 GPU hours and about a day with three workers.
 - **New kernel batches** (`/triton-batch`): nobody is assigned for now; the 158 open kernels wait.
 
 ## Open questions in the experiment
