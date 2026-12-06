@@ -9,6 +9,7 @@ import pathlib
 import sys
 import threading
 import time
+import tomllib
 from collections.abc import Iterator
 from typing import Any
 
@@ -190,7 +191,8 @@ def test_check_command(serve: Any, monkeypatch: pytest.MonkeyPatch, capsys: pyte
 
 def test_connect_resolves_provider_and_model() -> None:
     default, providers = llm_api.load_providers()
-    assert default == "swissai" and providers["swissai"].base_url == "https://api.swissai.svc.cscs.ch/v1"
+    listed = tomllib.loads(SCRIPT.with_name("providers.toml").read_text())["providers"]["swissai"]["base_url"]
+    assert default == "swissai" and providers["swissai"].base_url == listed
     env = {"SWISSAI_RESEARCH_API_KEY": "k", "ANTHROPIC_API_KEY": "a"}
     assert llm_api.connect("x", environ=env).provider.name == "swissai"
     picked = llm_api.connect(environ={**env, "PIPELINE_AGENT_PROVIDER": "anthropic", "PIPELINE_AGENT_MODEL": "c"})

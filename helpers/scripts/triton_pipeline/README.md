@@ -164,10 +164,7 @@ library only: run it without the project environment (the lockfile is Linux-only
 `keys.env` next to `llm_api.py` (git-ignored; copy `keys.env.example`), so it need not be exported in every shell.
 
 ```python
-import sys
-
-sys.path.insert(0, "helpers/scripts/triton_pipeline")
-import llm_api
+import llm_api  # from a script in helpers/scripts/triton_pipeline/, whose folder is on sys.path
 
 llm = llm_api.connect(model="CSCS-Inference/zai-org/GLM-5.3", log="calls.jsonl")  # provider: swissai by default
 reply = llm.complete([{"role": "user", "content": prompt}], temperature=0.7, seed=1, max_tokens=32000, tag="hotspot r1")

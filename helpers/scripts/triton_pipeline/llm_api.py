@@ -30,8 +30,6 @@ The provider defaults to ``PIPELINE_AGENT_PROVIDER``, then to the file's ``defau
 ``PIPELINE_AGENT_MODEL``. ``base_url`` with ``api_key_env`` names a provider that is not in the file.
 """
 
-from __future__ import annotations
-
 import argparse
 import dataclasses
 import datetime

@@ -26,8 +26,6 @@ Exit codes: 0 every harness step validated, 1 the kernel failed (no code block, 
 2 the call or a tool failed (LLMError, sync.sh, ssh). A summary row goes to the log as ``{"tag": "summary", ...}``.
 """
 
-from __future__ import annotations
-
 import argparse
 import datetime
 import json
@@ -38,9 +36,10 @@ import subprocess
 import sys
 from collections.abc import Sequence
 
+# A sibling tool: this folder is on sys.path when the tools run as scripts (tests load it into sys.modules).
+import llm_api
+
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
-import llm_api  # noqa: E402
 
 SC = pathlib.PurePosixPath("hpcagent_bench/benchmarks/scientific_computing")
 PILOT = SC / "structured_grids/laplacian_stencil_3d/laplacian_stencil_3d_triton.py"

@@ -13,6 +13,7 @@ import pathlib
 import subprocess
 import sys
 import threading
+import types
 from collections.abc import Iterator
 from typing import Any
 
@@ -20,11 +21,20 @@ import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "helpers" / "scripts" / "triton_pipeline"
-sys.path.insert(0, str(SCRIPTS))
-spec = importlib.util.spec_from_file_location("api_smoke", SCRIPTS / "api_smoke.py")
-assert spec is not None and spec.loader is not None
-api_smoke = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(api_smoke)
+
+
+def load(name: str) -> types.ModuleType:
+    """Import a tool by file; registered in sys.modules so the next tool's ``import <name>`` finds it."""
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+load("llm_api")
+api_smoke = load("api_smoke")
 
 KERNEL_CODE = "import triton\n\n\ndef kernel(A, x, out):\n    pass\n"
 
