@@ -904,7 +904,7 @@ def test_two_people_share_one_campaign_through_the_database_and_run_each_kernel_
     bo = tmp_path / "bo"
     base = ["--results", str(bo), "--model", "m/x"]
     assert campaign(repo, tools, tmp_path, "run", "--db", "--iterations", "2", *base) == 2  # one setting each
-    assert campaign(repo, tools, tmp_path, "run", "--db", "--iterations", "1", *base) == 0
+    assert campaign(repo, tools, tmp_path, "run", "--db", "--results", str(bo)) == 0  # joining needs no settings
     folder = bo / "c1"
     assert api_campaign.read_kernels(folder) == ["ours", "toy", "toy2", "toy3"]  # taken from the database
     assert (folder / "toy2" / "summary.json").exists() and not (folder / "toy").exists()

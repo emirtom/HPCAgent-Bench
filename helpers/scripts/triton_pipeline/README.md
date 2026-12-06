@@ -190,6 +190,9 @@ uv run --no-project --python 3.12 $T/api_smoke.py --model CSCS-Inference/zai-org
 
 ## The API campaign
 
+To run or join one step by step, follow [`docs/triton_pipeline/api-campaign.md`](../../../docs/triton_pipeline/api-campaign.md);
+this section is the reference.
+
 `api_campaign.py` runs every kernel the student cluster can run through five iterations, three kernels at a time,
 and collects the results for an analysis across kernels. Nothing is merged or pushed, and it makes no worktree, branch
 or checkout change: each attempt is a file in the campaign folder `$PIPELINE_RESULTS/api-campaign/<campaign>/`.
@@ -235,7 +238,7 @@ or checkout change: each attempt is a file in the campaign folder `$PIPELINE_RES
   their LLM calls, syncs and static tests while another worker's job runs. GPU time is therefore serial: about 650
   jobs, so every minute of an average job costs about 11 of the 200 hours. Measure the job time in the pilot.
 - **Resume and stop.** `run` records its settings in `campaign.json` and refuses different ones later (a new setting
-  is a new campaign). Rerunning it skips finished kernels and continues a partial one at its next iteration. Touch
+  is a new campaign); a flag left out takes the recorded value, so resuming or joining needs no setting flags. Rerunning it skips finished kernels and continues a partial one at its next iteration. Touch
   `STOP` in the campaign folder, or press Ctrl-C once, to stop after the current iterations.
 - **Results.** Per kernel: `iter<i>/` (reply.md, kernel.py, gpu.out, roofline.txt, digest.txt, result.json),
   `calls.jsonl` (every prompt and reply with tokens and time), `commands.log`, `summary.json` and `log.md`. Each

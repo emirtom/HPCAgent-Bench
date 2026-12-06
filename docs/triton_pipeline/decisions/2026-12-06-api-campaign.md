@@ -75,3 +75,8 @@ feedback works and where it fails, by dwarf and by bottleneck, before the pipeli
   `created_cache_tokens` 18,816 of 18,822 (`cached_tokens` 0 on this first call), so the shared-first prompt order
   should be read from cache by later calls. The first sync into a new worker checkout took 88 s (the venv);
   later syncs are incremental.
+- **Joining is one command** (`run --db --campaign <name>`), documented for people and their agents in
+  `docs/triton_pipeline/api-campaign.md` and the `/api-campaign` skill: a setting flag left out takes the campaign's
+  recorded value (an explicit different one is still refused), and `CAMPAIGN_RUNNER` can sit in keys.env. Why:
+  teammates' agents should join without copying the owner's settings by hand, and two people with the same login
+  name must not share claims.

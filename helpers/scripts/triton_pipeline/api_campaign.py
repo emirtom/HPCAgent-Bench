@@ -345,10 +345,34 @@ def dwarfs_of(folder: pathlib.Path) -> dict[str, str]:
     return {line.split()[1]: line.split()[0] for line in lines if line.strip() and not line.startswith("#")}
 
 
+#: Settings a flag left unset takes from the campaign's record, else from these.
+DEFAULTS = {"max_tokens": 32000, "iterations": 5, "minutes": 10, "target": api_loop.TARGET, "report": api_loop.REPORT}
+#: Flags that name a setting (argparse dest), in SETTINGS order without the base.
+SETTING_FLAGS = (
+    "model",
+    "provider",
+    "temperature",
+    "max_tokens",
+    "reasoning_effort",
+    "iterations",
+    "minutes",
+    "steps",
+    "target",
+    "report",
+)
+
+
+def fill_settings(args: argparse.Namespace, known: dict[str, Any] | None) -> None:
+    """A flag left unset takes the campaign's recorded value (resuming or joining needs no flags), else DEFAULTS."""
+    for key in SETTING_FLAGS:
+        if getattr(args, key) is None and known and key in known:
+            setattr(args, key, known[key])
+    for key, value in DEFAULTS.items():
+        if getattr(args, key) is None:
+            setattr(args, key, value)
+
+
 def cmd_run(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path, folder: pathlib.Path) -> int:
-    if not (args.model or os.environ.get("PIPELINE_AGENT_MODEL")):
-        print("name a model: --model or PIPELINE_AGENT_MODEL (`llm_api.py models` lists them)", file=sys.stderr)
-        return 2
     board = Board(folder / "campaign.log")
     db = open_database(args, board.note) if args.db else None
     if args.db:
@@ -362,6 +386,10 @@ def cmd_run(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path, f
     kernels = read_kernels(folder)
     record = folder / "campaign.json"
     known = json.loads(record.read_text()) if record.exists() else None
+    fill_settings(args, known)
+    if not (args.model or os.environ.get("PIPELINE_AGENT_MODEL")):
+        print("name a model: --model or PIPELINE_AGENT_MODEL (`llm_api.py models` lists them)", file=sys.stderr)
+        return 2
     wanted = settings(args, repo, known["base"] if known else None)
     if known is not None:
         diff = {k: (known.get(k), wanted[k]) for k in SETTINGS if known.get(k) != wanted[k]}
@@ -747,13 +775,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--model", help="model id (default PIPELINE_AGENT_MODEL)")
     p.add_argument("--provider", help="provider from providers.toml (default PIPELINE_AGENT_PROVIDER or its default)")
     p.add_argument("--temperature", type=float)
-    p.add_argument("--max-tokens", type=int, default=32000, help="reply budget, thinking included (default 32000)")
+    p.add_argument(
+        "--max-tokens", type=int, help="reply budget, thinking included (default: the campaign's, else 32000)"
+    )
     p.add_argument(
         "--reasoning-effort",
         help="for reasoning models, whose thinking counts in --max-tokens; values depend on the model (GLM-5.3: "
         "low/medium/high; DeepSeek V4.1: low/high/xhigh/max); unset leaves the model's default",
     )
-    p.add_argument("--iterations", type=int, default=5)
+    p.add_argument("--iterations", type=int, help="attempts per kernel (default: the campaign's, else 5)")
     p.add_argument(
         "--workers",
         type=int,
@@ -762,14 +792,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         metavar=f"1..{MAX_WORKERS}",
         help=f"kernels at a time; each uses at most one GPU job, and the cluster takes {MAX_WORKERS} submitted jobs",
     )
-    p.add_argument("--minutes", type=int, default=10, help="gpu.sh -t per iteration (default 10)")
-    p.add_argument(
-        "--target", default=api_loop.TARGET, help="preset each iteration is timed and profiled at (default L)"
-    )
+    p.add_argument("--minutes", type=int, help="gpu.sh -t per iteration (default: the campaign's, else 10)")
+    p.add_argument("--target", help="preset each iteration is timed and profiled at (default: the campaign's, else L)")
     p.add_argument(
         "--report",
-        default=api_loop.REPORT,
-        help="preset of the report measurement, docs/sample_sc_triton.md's (default L)",
+        help="preset of the report measurement, docs/sample_sc_triton.md's (default: the campaign's, else L)",
     )
     p.add_argument(
         "--steps", nargs="+", help="gpu.sh steps per iteration (default S preset:T ncu:T ncu-full:T, T=--target)"

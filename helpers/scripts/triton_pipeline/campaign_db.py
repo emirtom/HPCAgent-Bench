@@ -181,8 +181,9 @@ def database_url(environ: Mapping[str, str] | None = None) -> str | None:
 
 
 def runner_label(environ: Mapping[str, str] | None = None) -> str:
-    """Who runs the campaign, recorded with every row: ``CAMPAIGN_RUNNER``, else the login name."""
-    env = os.environ if environ is None else environ
+    """Who runs the campaign, recorded with every row and owning its claims: ``CAMPAIGN_RUNNER`` (exported or in
+    keys.env), else the login name."""
+    env = llm_api.with_keys(os.environ if environ is None else environ)
     return env.get(RUNNER_VAR) or getpass.getuser()
 
 

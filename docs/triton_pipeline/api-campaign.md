@@ -1,0 +1,136 @@
+# Running or joining the API campaign
+
+This is the step-by-step guide for a person or their coding agent to run the API campaign or join one someone else
+started. The tools live on branch `justus/api-automization` only (not `main`). The full reference is the "API
+campaign" section of [the tools README](../../helpers/scripts/triton_pipeline/README.md#the-api-campaign); the
+reasons behind each choice are in [the campaign decision](decisions/2026-12-06-api-campaign.md).
+
+## What it does
+
+One model writes a Triton kernel for each scientific kernel the student cluster can run, in five attempts per
+kernel. Each attempt sees what was measured for the earlier ones. Everything runs on your machine except the GPU
+work, which runs on your student-cluster account. For each kernel, in sequence:
+
+1. **Claim.** The worker takes the next kernel from the shared Postgres database (Neon), so nobody else runs it.
+2. **Prompt.** Iteration 1 gets the harness guide, helpers, an example kernel, the task, the kernel's NumPy
+   reference and manifest. From iteration 2 on, the prompt adds the best kernel so far with its medians, its
+   roofline row and its Nsight Compute digest, the latest failure's log, and a table of every attempt.
+3. **One LLM call** (Swiss AI platform). The reply is a `## Hypothesis` paragraph and one Python module.
+4. **Commit and sync.** The module becomes a commit (git plumbing, no checkout or branch), synced to your cluster
+   checkout `<campaign>-w<k>`.
+5. **Static tests** on the login node (no state between calls, library rule). A refused module gets one free retry.
+6. **One GPU job**: validate at S, time at L, profile at L with ncu.
+7. **Roofline**: where the kernel sits against the RTX 5060 Ti's DRAM, L2 and compute roofs.
+8. **Save and upload.** The iteration is written to the campaign folder and uploaded to the database. Then the
+   next iteration starts at step 2.
+9. **After five attempts**, the best kernel is measured once more in a fresh job (the course's protocol at L), and
+   the kernel is marked done.
+
+Up to three kernels run at a time (`--workers`, at most 3: the cluster takes three submitted jobs per student and
+runs one). The other workers make their LLM calls while one job runs. One iteration takes about 5 to 10 minutes;
+one kernel takes 30 to 45 minutes.
+
+## One-time setup
+
+1. **Cluster access.** You need a student-cluster account with the `dphpc` GPU account, and an ssh host alias
+   `student-cluster` with key login: `ssh student-cluster true` must succeed without a password prompt.
+2. **Your machine.** macOS or Linux (on Windows, WSL), with `git` and [uv](https://docs.astral.sh/uv/). Keep it
+   awake and online during a run (on a Mac, run under `caffeinate -i`).
+3. **The code.** Clone `emirtom/HPCAgent-Bench` and check out `justus/api-automization`:
+   `git clone https://github.com/emirtom/HPCAgent-Bench.git && cd HPCAgent-Bench && git checkout justus/api-automization`.
+   Use the commit the campaign was started from: if yours builds another prompt, `run` refuses and names the commit.
+4. **`site.env`.** In `helpers/scripts/triton_pipeline/`, `cp site.env.example site.env` and set `PIPELINE_ROOT`
+   to `/scratch/users/<your cluster user>`. The file is git-ignored.
+5. **`keys.env`.** In the same folder, `cp keys.env.example keys.env`, `chmod 600 keys.env`, then fill in:
+   - `SWISSAI_RESEARCH_API_KEY=` with your own Swiss AI key;
+   - `CAMPAIGN_DATABASE_URL=` with the connection string the campaign's owner (emirtom) gives you privately;
+   - `CAMPAIGN_RUNNER=` with your name (it owns your claims, and must differ from everyone else's).
+
+   The file is git-ignored. Agents: never print, echo, paste or commit its values. Check a value is there with
+   `grep -c '^CAMPAIGN_DATABASE_URL=.' keys.env`, not by reading the file.
+6. **Cluster tools.** From the repository root, run `bash helpers/scripts/triton_pipeline/deploy_tools.sh` once
+   (again after pulling changes to the tools).
+7. **Smoke check.** From the repository root, set `T=helpers/scripts/triton_pipeline`, then run
+   `bash $T/sync.sh . smoke` and `bash $T/gpu.sh smoke $(git rev-parse HEAD) jacobi_1d S`. The output must include
+   `REVISION CHECK OK` and `validation: SUCCESS`.
+
+## Join a running campaign
+
+Ask the owner for the campaign's name, then run from the repository root:
+
+```bash
+caffeinate -i uv run --no-project --python 3.12 helpers/scripts/triton_pipeline/api_campaign.py run --db --campaign <campaign>
+```
+
+That is the whole command (drop `caffeinate -i` on Linux). The kernel list and every setting (model, reasoning
+effort, token budget, iterations, sizes, base commit) come from the database; `uv` installs the database driver.
+Don't pass setting flags: a different value is refused. It runs until the queue is empty, then prints the
+campaign's progress. Your results stay in `$PIPELINE_RESULTS/api-campaign/<campaign>/` (default
+`~/triton-results/...`) and in the database.
+
+## While it runs
+
+- **Watch:** each event is one line on the terminal and in `campaign.log` in the campaign folder. Per kernel,
+  `log.md` shows every iteration. `api_campaign.py status --campaign <campaign>` lists your kernels.
+- **Pause:** `touch STOP` in the campaign folder, or press Ctrl-C once. It stops after the current iterations and
+  loses nothing. Ctrl-C twice quits at once and loses at most the steps in flight.
+- **Resume:** run the same command again. It continues your unfinished kernels first, at their next iteration, and
+  never redoes a saved LLM reply or GPU job.
+- **Stop for good:** pause, then give your unfinished kernels back so others can take them (they restart from
+  iteration 1 elsewhere):
+  `uv run --no-project --python 3.12 helpers/scripts/triton_pipeline/api_campaign.py release --campaign <campaign>`.
+
+## Rules for agents
+
+- Run one `run` per person at a time, and never two with the same `CAMPAIGN_RUNNER`.
+- Never edit the prompt or tool files during a campaign, never pass `--force` on a shared campaign, and never edit
+  `kernels.txt` of a `--db` campaign (the queue lives in the database).
+- Commit or push nothing unless your user asks. Never push to `main`.
+- Never print or share `keys.env` values. Never put the connection string on a command line or in a log.
+- Don't delete a campaign folder that still has claimed kernels: `release` first.
+- The GPU budget is per account (200 hours, one job at a time). The whole campaign is about 12 to 18 GPU hours,
+  shared among everyone who joins.
+
+## When something goes wrong
+
+| Message | Meaning | What to do |
+|---|---|---|
+| `no database: put CAMPAIGN_DATABASE_URL=...` | keys.env has no connection string | Ask the owner for it, then add it to keys.env |
+| `these tools build another prompt than campaign ...` | your checkout differs from the campaign's tools | `git checkout <commit it names>`, then rerun |
+| `campaign.json has X=..., this run ...` | you passed a setting flag | Drop the flag |
+| `preflight: ...` | the cluster tools are old or missing | Run `deploy_tools.sh`, then rerun |
+| `database upload failed, retried later` | Neon was unreachable for a moment | Nothing: the next upload catches up |
+| `database: no claim after several tries` | the database stayed unreachable | Check your connection, then rerun |
+| `pausing: 3 kernels in a row stopped on infrastructure errors` | ssh, the cluster or the API is down | Read the kernels' `commands.log`, fix the cause, then rerun |
+| `not uploaded, the database has it claimed or finished by another runner` | a stale local folder | Nothing |
+
+## Look at the results
+
+Every iteration, call, profiled launch and re-measurement is in the database (schema `campaign`). The views
+`iteration_results` and `kernel_results` have one row per iteration and per kernel. Any Postgres client works
+(`psql "$CAMPAIGN_DATABASE_URL"`, the Neon console's SQL editor, or psycopg):
+
+```sql
+SELECT kernel, outcomes, best_ms, report_ms, completion_tokens, gpu_seconds
+FROM campaign.kernel_results WHERE campaign = '<campaign>' ORDER BY kernel;
+
+SELECT dwarf, avg((outcome = 'ok')::int) AS ok_rate, avg(roof_pct) AS roof_pct, sum(gpu_seconds) / 3600 AS gpu_hours
+FROM campaign.iteration_results WHERE campaign = '<campaign>' GROUP BY dwarf ORDER BY ok_rate;
+```
+
+`api_campaign.py summarize --campaign <campaign>` also writes `summary.csv` and `iterations.csv` from your own
+folder.
+
+## Start a new campaign (owner)
+
+```bash
+T=helpers/scripts/triton_pipeline
+uv run --no-project --python 3.12 $T/api_campaign.py select --campaign <campaign>   # writes kernels.txt: review it
+caffeinate -i uv run --no-project --python 3.12 $T/api_campaign.py run --db --campaign <campaign> \
+    --model CSCS-Inference/deepseek-ai/DeepSeek-V4.1-Flash-1017-batch --temperature 0.7 \
+    --max-tokens 80000 --reasoning-effort low
+```
+
+The first `run --db` records the settings and the kernel list in the database. Everyone else joins with the
+command above. To give someone access, share the connection string privately (never in the repository or a chat
+log), or add them to the Neon project `hpcagent-api-campaign` and let them copy it from the console.
