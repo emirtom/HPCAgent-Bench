@@ -68,3 +68,10 @@ feedback works and where it fails, by dwarf and by bottleneck, before the pipeli
   service); by default a call keeps its reply and the hashes of its prompt parts. A released kernel restarts from
   iteration 1 elsewhere: taking over another runner's iterations would need their commits, which stay in that
   runner's repository.
+- **Check of the final code** (campaign `trial2`, arc_distance, one iteration, `run --db`, 2026-12-06): ok at the
+  first attempt, 4.068 ms at L (95% of the DRAM roof), 4.073 ms reported; 84 s of LLM call (18.8K prompt tokens,
+  11.1K completion of which 9.5K reasoning), a 115 s GPU job, 5 min 11 s for the iteration. Every row reached Neon.
+  The Swiss AI platform reports `reasoning_tokens` and caches prompt prefixes: the call's usage shows
+  `created_cache_tokens` 18,816 of 18,822 (`cached_tokens` 0 on this first call), so the shared-first prompt order
+  should be read from cache by later calls. The first sync into a new worker checkout took 88 s (the venv);
+  later syncs are incremental.

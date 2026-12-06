@@ -61,7 +61,8 @@ Since 2026-12-03 ([decisions/2026-12-03-experiment-best-of-10-vs-pipeline.md](de
   emirtom's 200 GPU hours and about a day with three workers. Results also go to a shared Postgres database
   (`run --db`), which hands out the kernels, so teammates can join with their own cluster accounts. The database is
   the Neon project `hpcagent-api-campaign` (Frankfurt, emirtom's organization; trial1 backfilled 2026-12-06); ask
-  emirtom for access. Open: a one-iteration check of the new code before the full run.
+  emirtom for access. The one-iteration check of the final code passed (campaign `trial2`, arc_distance, 2026-12-06):
+  ready for the full run.
 - **New kernel batches** (`/triton-batch`): nobody is assigned for now; the 158 open kernels wait.
 
 ## Open questions in the experiment
