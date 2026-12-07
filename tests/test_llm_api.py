@@ -167,6 +167,12 @@ def test_a_silent_stream_fails_instead_of_hanging(serve: Any) -> None:  # noqa: 
     assert time.monotonic() - started < 1.5
 
 
+def test_a_stream_that_stops_without_a_finish_reason_fails(serve: Any) -> None:  # noqa: ANN401
+    server = serve([[{"choices": [{"delta": {"reasoning_content": "still thinking"}}]}]])
+    with pytest.raises(llm_api.LLMError, match="without a finish reason after 1 pieces"):
+        llm(server).complete([{"role": "user", "content": "x"}], stream=lambda _: None)
+
+
 def test_last_code_block() -> None:
     reply = "Hypothesis: h\n```python\nold = 1\n```\ntext\n```python\nx = 2\n```\n"
     assert llm_api.last_code_block(reply) == "x = 2\n"

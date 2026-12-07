@@ -21,6 +21,9 @@ The model gets no tools and no cluster access. Everything else is plain code and
    ``<module>_triton.py``, committed as "Add a Triton baseline for <kernel>." (the pipeline's message).
 4. ``sync.sh`` the commit, run the two static tests (module state, library rule) in the cluster checkout on the
    login node, then ``gpu.sh <batch> <sha> <kernel> S preset:M`` (``--steps`` to change).
+5. Only with an ``ncu:<P>`` step in ``--steps``, ``roofline.py report`` on the kernel's ledger at that preset: one row per SHA, so this
+   kernel sits beside every earlier version of the same kernel (other models' runs, our hand-written baseline) with
+   its bound and % of roof. ``--flops`` passes the useful-FLOP formula through.
 
 Exit codes: 0 every harness step validated, 1 the kernel failed (no code block, a static test, validation),
 2 the call or a tool failed (LLMError, sync.sh, ssh). A summary row goes to the log as ``{"tag": "summary", ...}``.
@@ -256,6 +259,7 @@ def smoke(args: argparse.Namespace) -> int:
             max_tokens=args.max_tokens,
             reasoning_effort=args.reasoning_effort,
             tag="smoke-kernel",
+            extra=json.loads(args.extra) if args.extra else None,
             stream=None if args.quiet else lambda piece: print(piece, end="", flush=True),
         )
         print()
@@ -266,6 +270,8 @@ def smoke(args: argparse.Namespace) -> int:
             seconds=round(reply.seconds, 1),
         )
         print(f"{reply.prompt_tokens}+{reply.completion_tokens} tokens, {reply.seconds:.1f} s, {reply.finish_reason}")
+        if reply.finish_reason == "length":  # a cut-off reply may end in a half-written draft block
+            return finish(1, f"FAILED: the reply hit --max-tokens {args.max_tokens} before it finished")
         code = llm_api.last_code_block(reply.text)
         if code is None:
             return finish(1, "FAILED: the reply has no ```python block")
@@ -293,6 +299,14 @@ def smoke(args: argparse.Namespace) -> int:
             return finish(2, "ERROR: gpu.sh printed no harness RESULT row")
         for r in harness:
             print(f"  {r['preset']:>3} {r['dtype']}: {r['status']} {r.get('median_ms')} ms {r.get('reason') or ''}")
+        ncu = [step.split(":")[1] for step in args.steps if step.startswith("ncu:")]
+        if ncu:
+            report = (
+                f"{env['PIPELINE_TOOLS']}/roofline.py report {env['PIPELINE_LEDGER']}/{args.kernel}.jsonl {args.kernel}"
+            )
+            report += f" --preset {ncu[0]}" + (f" --flops {shlex.quote(args.flops)}" if args.flops else "")
+            remote = f"cd {shlex.quote(checkout)} && .venv/bin/python {report}"
+            summary["roofline"] = run(["ssh", "-o", "BatchMode=yes", env["PIPELINE_SSH"], remote], check=False)
         if all(r.get("status") == "SUCCESS" for r in harness):
             return finish(0, f"OK: {args.kernel} from {args.model} validated at {', '.join(args.steps)}")
         return finish(1, "FAILED: the kernel did not validate")
@@ -309,7 +323,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--base", default="origin/main", help="commit the worktree starts from (default origin/main)")
     p.add_argument("--worktree", help="default <repo parent>/worktrees/<batch>")
     p.add_argument("--log", help="JSONL log of the call and the summary (default beside the worktree)")
-    p.add_argument("--steps", nargs="+", default=["S", "preset:M"], help="gpu.sh steps (default S preset:M)")
+    p.add_argument(
+        "--steps",
+        nargs="+",
+        default=["S", "preset:M"],
+        help="gpu.sh steps (default S preset:M; add ncu:M for the roofline report)",
+    )
+    p.add_argument("--flops", help="useful FLOPs per call over the preset parameters, e.g. '4*N**2 + 3*N' (roofline)")
     p.add_argument("--minutes", type=int, default=5, help="gpu.sh -t (default 5)")
     p.add_argument("--temperature", type=float)
     p.add_argument("--seed", type=int)
@@ -319,6 +339,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="for reasoning models; the values depend on the model (GLM: low/medium/high; DeepSeek V4.1: low/high/xhigh/max)",
     )
     p.add_argument("--quiet", action="store_true", help="do not stream the reply to the terminal")
+    p.add_argument(
+        "--extra",
+        help='JSON merged into the request, e.g. \'{"chat_template_kwargs": {"enable_thinking": false}}\'',
+    )
     # Tests only: another main checkout, and a folder with stand-ins for site.sh, sync.sh and gpu.sh.
     p.add_argument("--repo", help=argparse.SUPPRESS)
     p.add_argument("--tools", help=argparse.SUPPRESS)

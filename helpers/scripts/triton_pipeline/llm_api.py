@@ -221,6 +221,8 @@ class LLM:
                         finish = choice.get("finish_reason") or finish
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             raise LLMError(f"the stream broke after {len(content) + len(reasoning)} pieces: {exc}") from None
+        if not finish:  # the server hung up mid-answer (seen with GLM after about 19 minutes)
+            raise LLMError(f"the stream ended without a finish reason after {len(content) + len(reasoning)} pieces")
         message = {"content": "".join(content), "reasoning_content": "".join(reasoning)}
         answer["choices"] = [{"message": message, "finish_reason": finish}]
         return answer
@@ -238,10 +240,13 @@ class LLM:
         reasoning_effort: str | None = None,
         tag: str = "",
         stream: Callable[[str], None] | None = None,
+        extra: Mapping[str, Any] | None = None,
     ) -> Reply:
         """One chat completion. Unset sampling values are left to the provider; ``tag`` is free text for the log.
 
-        With ``stream``, the reply is streamed and each piece of text goes to ``stream`` as it arrives."""
+        With ``stream``, the reply is streamed and each piece of text goes to ``stream`` as it arrives. ``extra`` is
+        merged into the request body as is, for model-specific options such as
+        ``{"chat_template_kwargs": {"enable_thinking": False}}``; it is logged with the sampling values."""
         sampling = {
             key: value
             for key, value in (
@@ -253,6 +258,7 @@ class LLM:
             )
             if value is not None
         }
+        sampling.update(extra or {})
         started = time.monotonic()
         body = {"model": self.model, "messages": list(messages), **sampling}
         answer = self.request("POST", "chat/completions", body) if stream is None else self._stream(body, stream)

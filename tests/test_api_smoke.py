@@ -47,10 +47,11 @@ def serve(replies: list[str], requests: list[dict[str, Any]]) -> http.server.Thr
         def do_POST(self) -> None:
             requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
             text = replies.pop(0)
+            finish = os.environ.get("FAKE_FINISH", "stop")
             if requests[-1].get("stream"):  # the reply in two pieces, then the usage, as server-sent events
                 events = [
                     {"model": "served", "choices": [{"delta": {"content": text[:5]}}]},
-                    {"choices": [{"delta": {"content": text[5:]}, "finish_reason": "stop"}]},
+                    {"choices": [{"delta": {"content": text[5:]}, "finish_reason": finish}]},
                     {"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 50}},
                 ]
                 data = "".join(f"data: {json.dumps(e)}\n\n" for e in events).encode() + b"data: [DONE]\n\n"
@@ -58,7 +59,7 @@ def serve(replies: list[str], requests: list[dict[str, Any]]) -> http.server.Thr
             else:
                 body = {
                     "model": "served",
-                    "choices": [{"message": {"content": text}, "finish_reason": "stop"}],
+                    "choices": [{"message": {"content": text}, "finish_reason": finish}],
                     "usage": {"prompt_tokens": 100, "completion_tokens": 50},
                 }
                 data = json.dumps(body).encode()
@@ -111,7 +112,11 @@ def tools(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib.Pa
     """Stand-ins for site.sh, sync.sh, gpu.sh and ssh. FAKE_STATIC and FAKE_STATUS steer the outcome."""
     d = tmp_path / "tools"
     calls = tmp_path / "calls.txt"
-    write(d / "site.sh", "export PIPELINE_SSH=fake-cluster PIPELINE_BATCHES=/scratch/batches\n")
+    write(
+        d / "site.sh",
+        "export PIPELINE_SSH=fake-cluster PIPELINE_BATCHES=/scratch/batches PIPELINE_TOOLS=/scratch/tools"
+        " PIPELINE_LEDGER=/scratch/ledger\n",
+    )
     write(d / "sync.sh", f'echo "sync $*" >>{calls}\necho "SYNCED /scratch/batches/$2 $3"\n')
     write(
         d / "gpu.sh",
@@ -186,7 +191,28 @@ def test_a_validated_kernel_goes_through_the_whole_path(
 ) -> None:
     replies, requests = llm
     replies.append(f"Here it is.\n```python\n{KERNEL_CODE}```\n")
-    assert smoke(repo, tools, "--kernel", "toy", "--temperature", "0.2", "--seed", "3") == 0
+    extra = '{"chat_template_kwargs": {"enable_thinking": false}}'
+    assert (
+        smoke(
+            repo,
+            tools,
+            "--kernel",
+            "toy",
+            "--temperature",
+            "0.2",
+            "--seed",
+            "3",
+            "--flops",
+            "4*N**2",
+            "--extra",
+            extra,
+            "--steps",
+            "S",
+            "preset:M",
+            "ncu:M",
+        )
+        == 0
+    )
     wt = repo.parent / "worktrees" / "b1"
     assert (wt / api_smoke.SC / "dense_linear_algebra/toy/toy_triton.py").read_text() == KERNEL_CODE
     assert git(wt, "log", "-1", "--format=%s").strip() == "Add a Triton baseline for toy."
@@ -197,13 +223,16 @@ def test_a_validated_kernel_goes_through_the_whole_path(
     assert calls[0] == f"sync {wt} b1 {sha}"
     assert calls[1].startswith("ssh -o BatchMode=yes fake-cluster cd /scratch/batches/b1 && ")
     assert "test_triton_module_state.py" in calls[1] and "test_triton_library_rule.py" in calls[1]
-    assert calls[2] == f"gpu -t 5 b1 {sha} toy S preset:M"
+    assert calls[2] == f"gpu -t 5 b1 {sha} toy S preset:M ncu:M"
+    assert "/scratch/tools/roofline.py report /scratch/ledger/toy.jsonl toy --preset M --flops '4*N**2'" in calls[3]
     assert requests[0]["temperature"] == 0.2 and requests[0]["seed"] == 3 and requests[0]["max_tokens"] == 32000
     assert requests[0]["stream"] is True
+    assert requests[0]["chat_template_kwargs"] == {"enable_thinking": False}
     row = summary(repo)
     assert row["outcome"].startswith("OK") and row["sha"] == sha and row["static_tests"] == "passed"
     assert [r["status"] for r in row["results"]] == ["SUCCESS", "SUCCESS"]
     assert row["completion_tokens"] == 50 and row["finish_reason"] == "stop"
+    assert "passed" in row["roofline"]  # the stand-in ssh echoes its canned line
 
 
 def test_an_existing_triton_file_is_never_overwritten(
@@ -218,6 +247,7 @@ def test_an_existing_triton_file_is_never_overwritten(
     ("reply", "env", "outcome"),
     [
         ("I cannot do that.", {}, "no ```python block"),
+        (f"```python\n{KERNEL_CODE}```\nnow the final", {"FAKE_FINISH": "length"}, "hit --max-tokens 32000"),
         (f"```python\n{KERNEL_CODE}```", {"FAKE_STATIC": "1 failed, 1 passed"}, "static test"),
         (f"```python\n{KERNEL_CODE}```", {"FAKE_STATUS": "FAILED"}, "did not validate"),
     ],

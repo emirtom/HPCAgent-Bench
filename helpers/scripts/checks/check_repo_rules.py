@@ -186,6 +186,8 @@ MEM_ZERO_EXEMPT = {
     # Euler (ETH): its cli_filter rejects any per-node memory request, --mem=0 included ("Requesting memory by
     # node is not supported. Use --mem-per-cpu."), even when the command line also passes --mem-per-cpu.
     "helpers/scripts/triton_pipeline/euler_cpu_baseline.sbatch",
+    "helpers/scripts/triton_pipeline/euler_numba_diag.sbatch",
+    "helpers/scripts/triton_pipeline/euler_numba_diag2.sbatch",
 }
 
 

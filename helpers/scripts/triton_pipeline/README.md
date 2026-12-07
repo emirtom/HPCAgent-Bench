@@ -115,6 +115,7 @@ through `gpu.sh` from a copy in `$PIPELINE_ROOT/pipeline/tools/`. After changing
 | `peaks.py`, `bw.py` | cluster | measure the compute, L2 and DRAM ceilings in `gpu.json` |
 | `pull_results.sh [dest]` | local | copies the ledgers and the Euler results off scratch, which has no backups |
 | `euler_cpu_baseline.sbatch` | Euler | Numba CPU baseline for the L report |
+| `euler_numba_diag.sbatch` | Euler | one S job that finds why Numba timed slow in the baseline job; run it before L |
 | `llm_api.py`, `providers.toml` | local | the LLM provider layer: one chat call to any OpenAI-compatible provider and model, logged (see below) |
 | `api_smoke.py` | local | smoke test of the API path: one LLM call writes one kernel, then sync, static tests and gpu.sh (see below) |
 | `api_loop.py`, `api_campaign.py` | local | the API campaign: five one-shot iterations per kernel, a few kernels at a time (see below) |
@@ -179,13 +180,15 @@ uv run --no-project --python 3.12 $T/llm_api.py check --model <id>      # does t
 
 `api_smoke.py` tests the whole path once, end to end: one call writes `<kernel>_triton.py` for an open kernel in a
 new worktree (branch `triton-<batch>` from `origin/main`), commits it, and runs `sync.sh`, the two static tests in the
-cluster checkout, and `gpu.sh <batch> <sha> <kernel> S preset:M`, all unchanged. The model gets the kernel rules from
+cluster checkout, and `gpu.sh <batch> <sha> <kernel> S preset:M`, all unchanged. With `--steps S preset:M ncu:M` it then prints
+`roofline.py report` for the kernel: one row per SHA in the ledger, so the new kernel sits beside every earlier version of it
+(other models, our hand-written baseline) with its bound and % of roof (`--flops` adds the useful-FLOP columns). The model gets the kernel rules from
 `.claude/agents/kernel-implementer.md`, `docs/triton_authoring.md`, the Triton helpers, our laplacian pilot and the
 kernel's manifest, initializer and NumPy reference, and no tools. There is no retry and no tuning: it checks the
 plumbing, not the model. Exit 0 means every harness step validated, 1 the kernel failed, 2 the call or a tool failed.
 
 ```bash
-uv run --no-project --python 3.12 $T/api_smoke.py --model CSCS-Inference/zai-org/GLM-5.3 --kernel atax
+uv run --no-project --python 3.12 $T/api_smoke.py --model CSCS-Inference/deepseek-ai/DeepSeek-V4.1-Flash-1017-batch --kernel gesummv
 ```
 
 ## The API campaign
