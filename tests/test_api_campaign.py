@@ -327,7 +327,7 @@ def test_five_iterations_keep_the_best_and_feed_every_analysis_forward(
     assert "Your earlier attempts" not in first and "which design you chose" in first
     # Attempt 3 sees attempt 2's failure (log and hypothesis) and attempt 1 as the best, with its measurements.
     third = llm.user(2)
-    assert "attempt 3 of 5" in third and "Best so far: attempt 1" in third
+    assert "Best so far: attempt 1" in third
     assert "VALIDATION FAILED: out max abs error 3.2" in third and "Tile it by 128 rows." in third
     assert "occupancy limited by registers" in third and "| DRAM | 61% |" in third
     assert "| 2 | validation_failed |" in third
@@ -340,7 +340,12 @@ def test_five_iterations_keep_the_best_and_feed_every_analysis_forward(
     assert len(calls) == 6 and all(c["slot"] == "c1-w1" and c["minutes"] == "10" for c in calls)
     assert all(c["stop_on_fail"] == "1" for c in calls)
     assert calls[0]["steps"] == ["S", "preset:L", "ncu:L", "ncu-full:L"] and calls[-1]["steps"] == ["report:L:api-c1"]
-    assert "lowest harness median at preset L with validation passing at S and L" in third
+    assert "Validation must pass at S and L; speed is the harness median at preset L." in third
+    assert (
+        "runs as fast as you can make it" in third
+        and "what the measurements above show" in third
+        and "attempt 3 of" not in third
+    )
     system = llm.requests[0]["messages"][0]["content"]
     assert "timed and profiled at preset L; the reported number is a fresh measurement at L" in system
     assert "At L most working sets" in system
@@ -492,7 +497,8 @@ def test_the_prompt_puts_shared_material_first_and_fits_one_shot_calls(
     other = api_loop.campaign_prompt(tree, "toy2")[1]["content"]
     assert user[: user.index("## Your task")] == other[: other.index("## Your task")]
     first = api_loop.build_messages(base, api_loop.describe(tree, "toy"), [], 5)[1]["content"]
-    assert "Your goal is the lowest harness median at preset L with validation passing at S and L. You get 5" in first
+    assert "Write a correct Triton implementation of this kernel that runs as fast as you can make it" in first
+    assert "You get 5" not in first and "earlier attempts" not in first
 
 
 def test_our_hand_guided_kernel_is_regenerated_and_measured_for_comparison(

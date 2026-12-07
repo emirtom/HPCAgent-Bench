@@ -72,23 +72,24 @@ FORMAT = """## Reply format
 Reply with a line `## Hypothesis` followed by one paragraph, then the complete module in one ```python block. \
 {what} The last ```python block in your reply is saved as `{module}_triton.py`, unchanged."""
 
-FIRST = (
-    "Your goal is the lowest harness median at preset {target} with validation passing at S and {target}. You get "
-    "{total} attempts, each one run on the RTX 5060 Ti; after each you see what we measured (medians, the hardware "
-    "roofline, the Nsight Compute digest) and can improve on your best kernel. In the paragraph, say which design you "
-    "chose for this GPU and why."
+#: Attempt 1, and every sample of the independent (parallel) arm: the full goal (correct and fast), nothing about
+#: later attempts or feedback, so the first prompt is word for word the same in both arms. The GPU facts are in the
+#: system message (kernel-implementer.md), which both arms see; no tips are added here, so the arms differ only in the
+#: measurements the sequential arm gets back.
+GOAL = (
+    "Write a correct Triton implementation of this kernel that runs as fast as you can make it on the RTX 5060 Ti. "
+    "Validation must pass at S and {target}; speed is the harness median at preset {target}."
 )
-LATER = (
-    "In the paragraph, name the bottleneck the measurements below show (cite the roofline row and the ncu digest) and "
-    "the ONE change you make to address it."
-)
+FIRST = GOAL + " In the paragraph, say which design you chose and why."
+#: Attempts 2 on (sequential arm only): the same goal, word for word, after ANALYSIS's measurements.
+LATER = GOAL + " In the paragraph, say what the measurements above show and what you change."
 
+#: Attempts 2 on (sequential arm only): the measurements of every earlier attempt, and no advice beyond them. It does
+#: not say how many attempts are left, so a model cannot play safe or gamble near the end.
 ANALYSIS = """## Your earlier attempts and what we measured
 
-This is attempt {attempt} of {total}; each attempt is one run on the RTX 5060 Ti. Your goal is the lowest harness \
-median at preset {target} with validation passing at S and {target}. Below are the best kernel so far with everything we measured \
-for it, your latest attempt if it was not the best, and the history of all attempts. Do not repeat an idea that the \
-history shows did not help. If you rewrite from the best kernel, keep what made it correct.
+Below are the best kernel so far with everything we measured for it, your latest attempt if it was not the best, \
+and the history of all attempts.
 
 {best}
 {latest}
@@ -617,8 +618,8 @@ def build_messages(
             latest=latest_text,
             history="\n".join(history),
         )
-    first = FIRST.format(target=target, total=total)
-    user += "\n\n" + FORMAT.format(what=LATER if done else first, module=kernel.module)
+    what = (LATER if done else FIRST).format(target=target)
+    user += "\n\n" + FORMAT.format(what=what, module=kernel.module)
     system = campaign_system(base[0]["content"], target, report)
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
