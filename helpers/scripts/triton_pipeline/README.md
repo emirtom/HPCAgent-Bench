@@ -245,7 +245,9 @@ or checkout change: each attempt is a file in the campaign folder `$PIPELINE_RES
   jobs, so every minute of an average job costs about 11 of the 200 hours. Measure the job time in the pilot.
 - **Resume and stop.** `run` records its settings in `campaign.json` and refuses different ones later (a new setting
   is a new campaign); a flag left out takes the recorded value, so resuming or joining needs no setting flags. Rerunning it skips finished kernels and continues a partial one at its next iteration. Touch
-  `STOP` in the campaign folder, or press Ctrl-C once, to stop after the current iterations.
+  `STOP` in the campaign folder, or press Ctrl-C once, to stop after the current iterations. Touch `FINISH` (or start
+  with `--finish`) to run the kernels in hand, and with the database this runner's unfinished ones, to the end and
+  take no new one.
 - **Results.** Per kernel: `iter<i>/` (reply.md, kernel.py, gpu.out, roofline.txt, digest.txt, result.json),
   `calls.jsonl` (every prompt and reply with tokens and time), `commands.log`, `summary.json` and `log.md`. Each
   `result.json` holds the attempt's tokens per call (prompt, cached, completion, reasoning), its time per phase (LLM,

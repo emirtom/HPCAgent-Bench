@@ -148,6 +148,15 @@ def module_name(kdir: pathlib.Path) -> str:
     return refs[0].name.removesuffix("_numpy.py")
 
 
+def initializer(kdir: pathlib.Path, module: str) -> str:
+    """The input initializer ``<module>.py`` (its stem is the module name, not the kernel's folder name). A kernel
+    without one has its inputs filled by the harness from the manifest's ``args``."""
+    path = kdir / f"{module}.py"
+    if path.exists():
+        return path.read_text().strip()
+    return "# (no initializer: the harness fills the arguments the manifest lists under `args`)"
+
+
 def pilot_for(kernel: str) -> pathlib.PurePosixPath:
     """The conventions example for a kernel: never the kernel's own file."""
     return PILOT_FALLBACK if PILOT.name == f"{kernel}_triton.py" else PILOT
@@ -168,7 +177,7 @@ def prompt_fields(repo: pathlib.Path, kernel: str) -> dict[str, str]:
         pilot_path=str(pilot),
         pilot=(repo / pilot).read_text().strip(),
         manifest=(kdir / f"{kernel}.yaml").read_text().strip(),
-        init=(kdir / f"{kernel}.py").read_text().strip(),
+        init=initializer(kdir, module),
         reference=(kdir / f"{module}_numpy.py").read_text().strip(),
     )
 

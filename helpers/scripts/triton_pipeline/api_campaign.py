@@ -470,6 +470,18 @@ def cmd_run(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path, f
     infra_lock = threading.Lock()
     stop_file = folder / "STOP"
     stop_file.unlink(missing_ok=True)
+    finish_file = folder / "FINISH"  # finish the kernels in hand and this runner's unfinished ones, take no new one
+    finish_file.unlink(missing_ok=True)
+    finishing_noted = threading.Event()
+
+    def finishing() -> bool:
+        if not (args.finish or finish_file.exists()):
+            return False
+        if not finishing_noted.is_set():
+            finishing_noted.set()
+            board.note("finishing: no new kernels; the ones in hand and this runner's unfinished ones still run")
+        return True
+
     stopping = threading.Event()
 
     def interrupted(*_: object) -> None:
@@ -524,15 +536,18 @@ def cmd_run(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path, f
 
     def take_kernel() -> str | None:
         if db is None:
-            try:
-                return work.get_nowait()
-            except queue.Empty:
-                return None
+            while True:
+                try:
+                    kernel = work.get_nowait()
+                except queue.Empty:
+                    return None
+                if not finishing() or any((folder / kernel).glob("iter*/result.json")):
+                    return kernel
         for wait in CLAIM_WAITS:  # never run a kernel without its claim: on errors wait, then give up
             try:
                 with tried_lock:
                     done = {k for k in kernels if (folder / k / "summary.json").exists()}
-                    kernel = db.claim(args.campaign, sorted(tried | done))
+                    kernel = db.claim(args.campaign, sorted(tried | done), own_only=finishing())
                     if kernel is not None:
                         tried.add(kernel)
                 if kernel is not None:
@@ -919,6 +934,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--max-kernels",
         type=int,
         help="run: take at most this many kernels, then stop (default: until the queue is empty)",
+    )
+    p.add_argument(
+        "--finish",
+        action="store_true",
+        help="run: take no new kernels, only finish this runner's unfinished ones (as `touch FINISH` does in a "
+        "running campaign)",
     )
     p.add_argument(
         "--steps", nargs="+", help="gpu.sh steps per iteration (default S preset:T ncu:T ncu-full:T, T=--target)"

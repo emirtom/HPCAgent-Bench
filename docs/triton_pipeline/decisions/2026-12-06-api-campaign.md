@@ -109,3 +109,14 @@ feedback works and where it fails, by dwarf and by bottleneck, before the pipeli
   (median 37.263 ms, interval 37.255-37.281 ms; printed host-clock median 37.342 ms), and the `gpu state` lines
   parsed (SM 2565 of 3090 MHz after the timed step); all of it reached Neon. The comparison itself ran only in the
   tests (no ok kernel in the check). Asked for by emirtom.
+- **Initializer by module name; a way to finish up (2026-12-07).** The prompt read each kernel's initializer as
+  `<kernel>.py`, but 13 campaign kernels keep an older module name (`module_name` in the manifest, e.g.
+  `dwt2d_daubechies` → `daubechies_dwt2d.py`), so they crashed before the first LLM call (`dwt2d_daubechies` in
+  `ds-flash-1`). The initializer is now `<module>.py`, and a kernel without one (`particle_drift_kick`, whose inputs
+  the harness fills from the manifest's `args`) says so. The prompt template still titles the section
+  `{kernel}.py`: changing it would change the prompt hash and split `ds-flash-1`, which stays `v1` (hash
+  dfe3d7d9e1cf); the 13 kernels see their real initializer under their folder's name. A crashed kernel stays
+  `running` in Neon under its runner, so that runner's next run takes it back first (anyone else's after 3 hours).
+  `touch FINISH` (or `run --finish`) ends a run without cutting a kernel short: the kernels in hand and the
+  runner's unfinished ones finish, no new one is taken. Why: STOP pauses mid-kernel, and someone leaving for the
+  day wants whole kernels. Asked for by emirtom.

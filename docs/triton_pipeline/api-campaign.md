@@ -127,6 +127,9 @@ To run a particular set of kernels, start a separate campaign with its own name 
   loses nothing. Ctrl-C twice quits at once and loses at most the steps in flight.
 - **Resume:** run the same command again. It continues your unfinished kernels first, at their next iteration, and
   never redoes a saved LLM reply or GPU job.
+- **Finish up:** `touch FINISH` in the campaign folder. Every kernel in hand runs to the end (all its iterations
+  and the report), no new kernel is taken, and the run ends. To start a run that only finishes your unfinished
+  kernels (after a pause, say), add `--finish` to the run command. Unlike a pause, nothing is left half done.
 - **One kernel at a time:** add `--max-kernels 1` (or any number) to stop after that many kernels.
 - **Stop for good:** pause, then give your unfinished kernels back so others can take them (they restart from
   iteration 1 elsewhere):

@@ -237,3 +237,19 @@ def test_a_bad_kernel_fails_without_a_retry(
     assert smoke(repo, tools, "--kernel", "toy") == 1
     assert len(llm[1]) == 1
     assert outcome in summary(repo)["outcome"]
+
+
+@pytest.mark.parametrize(
+    ("kernel", "initializer"),
+    [("dwt2d_daubechies", "daubechies_dwt2d.py"), ("mandelbrot_escape_count", "mandelbrot1.py"), ("jacobi_2d", None)],
+)
+def test_the_initializer_is_found_by_its_module_name(kernel: str, initializer: str | None) -> None:
+    fields = api_smoke.prompt_fields(ROOT, kernel)
+    kdir = ROOT / fields["kdir"]
+    expected = (kdir / (initializer or f"{kernel}.py")).read_text().strip()
+    assert fields["init"] == expected
+
+
+def test_a_kernel_without_initializer_says_the_harness_fills_its_arguments() -> None:
+    fields = api_smoke.prompt_fields(ROOT, "particle_drift_kick")
+    assert "no initializer" in fields["init"] and fields["module"] == "particle_drift_kick"

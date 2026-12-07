@@ -224,3 +224,13 @@ def test_a_kernel_whose_runner_went_silent_is_taken_over(schema: str, tmp_path: 
         ("b", "running", "bo", "v1"),
     ]
     assert query(schema, "SELECT DISTINCT version FROM {s}.iteration_results") == [("v1",)]
+
+
+def test_a_finishing_runner_takes_back_only_its_own_unfinished_kernels(schema: str) -> None:
+    ana = campaign_db.Database(URL, schema=schema, runner="ana")
+    ana.join(SETTINGS, [("grids", "a"), ("grids", "b")])
+    assert ana.claim("t1", own_only=True) is None  # nothing of hers yet, and b, a are new
+    assert ana.claim("t1") == "a"
+    assert ana.claim("t1", own_only=True) == "a"  # a resumed run finishing up gets a back
+    assert ana.claim("t1", ["a"], own_only=True) is None  # but never b
+    assert ana.progress("t1") == {"pending": 1, "running": 1}

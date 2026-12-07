@@ -623,12 +623,12 @@ class Database:
             )
             return known
 
-    def claim(self, campaign: str, busy: Sequence[str] = ()) -> str | None:
+    def claim(self, campaign: str, busy: Sequence[str] = (), own_only: bool = False) -> str | None:
         """Mark the next kernel nobody runs as ``running`` by this runner and return it; None when nothing is left.
         First this runner's own unfinished kernels (a resumed run), then in queue order the pending ones and those
         whose runner stopped: ``running`` or ``infra_error`` with no heartbeat for STALE_HOURS (a dead laptop; the
         kernel restarts from iteration 1). Atomic, so two runners never get the same kernel. ``busy`` are kernels
-        this process runs already."""
+        this process runs already. ``own_only`` (a run finishing up) takes only this runner's unfinished kernels."""
         with self.connect() as conn, conn.cursor() as cur:
             cur.execute(
                 f"""
@@ -637,6 +637,7 @@ class Database:
                 WHERE (campaign, kernel) = (
                     SELECT campaign, kernel FROM {self.schema}.kernels
                     WHERE campaign = %(campaign)s AND NOT (kernel = ANY(%(busy)s::text[]))
+                      AND (NOT %(own_only)s OR (status IN ('running', 'infra_error') AND runner = %(runner)s))
                       AND (status = 'pending'
                            OR (status IN ('running', 'infra_error')
                                AND (runner = %(runner)s
@@ -652,6 +653,7 @@ class Database:
                     "campaign": campaign,
                     "busy": list(busy),
                     "stale": STALE_HOURS,
+                    "own_only": own_only,
                 },
             )
             hit = cur.fetchone()

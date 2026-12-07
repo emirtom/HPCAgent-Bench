@@ -892,7 +892,7 @@ class FakeDatabase(campaign_db.Database):
             )
         return known
 
-    def claim(self, campaign: str, busy: Any = ()) -> Any:  # noqa: ANN401
+    def claim(self, campaign: str, busy: Any = (), own_only: bool = False) -> Any:  # noqa: ANN401
         if self.tables.get("claims_down"):
             raise campaign_db.DatabaseError("server closed the connection")
         free = [
@@ -900,6 +900,7 @@ class FakeDatabase(campaign_db.Database):
             for k in self.tables["kernels"].values()
             if k["kernel"] not in busy
             and (k["status"] == "pending" or (k["status"] in ("running", "infra_error") and k["runner"] == self.runner))
+            and not (own_only and k["status"] == "pending")
         ]
         free.sort(key=lambda k: (k["status"] == "pending", k["position"]))
         if not free:
@@ -1074,3 +1075,38 @@ def test_one_kernel_at_a_time_with_a_version_tag(
     assert campaign(repo, tools, tmp_path, "run", "--db", "--version", "v2") == 2  # a campaign keeps its version
     assert campaign(repo, tools, tmp_path, "run", "--db") == 0  # the rest, as v1
     assert json.loads((folder / "campaign.json").read_text())["version"] == "v1"
+
+
+def test_finishing_completes_the_kernels_in_hand_and_takes_no_new_one(
+    repo: pathlib.Path,
+    tools: pathlib.Path,
+    state: pathlib.Path,
+    llm: Server,
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    shared: dict[str, Any],
+) -> None:
+    assert campaign(repo, tools, tmp_path, "select") == 0
+    folder = tmp_path / "results" / "api-campaign" / "c1"
+    run = ["run", "--db", "--iterations", "2", "--workers", "1", "--model", "m/x"]
+    real = api_loop.Runner.iteration
+
+    def touching(name: str) -> Any:  # noqa: ANN401
+        def iteration(self: Any, i: int, base: Any, done: Any) -> Any:  # noqa: ANN401
+            record = real(self, i, base, done)
+            (folder / name).touch()
+            return record
+
+        return iteration
+
+    monkeypatch.setattr(api_loop.Runner, "iteration", touching("STOP"))
+    assert campaign(repo, tools, tmp_path, *run) == 3  # paused after ours' first iteration
+    monkeypatch.setattr(api_loop.Runner, "iteration", real)
+    assert campaign(repo, tools, tmp_path, *run, "--finish") == 3  # ours finished, nothing new taken
+    statuses = {k: v["status"] for k, v in shared["kernels"].items()}
+    assert statuses == {"ours": "done", "toy": "pending", "toy2": "pending", "toy3": "pending"}
+    monkeypatch.setattr(api_loop.Runner, "iteration", touching("FINISH"))
+    assert campaign(repo, tools, tmp_path, *run) == 3  # FINISH mid-run: toy runs both iterations, then it ends
+    assert (folder / "toy" / "summary.json").exists() and not (folder / "toy2").exists()
+    assert shared["kernels"]["toy2"]["status"] == "pending"
+    assert "finishing: no new kernels" in (folder / "campaign.log").read_text()
