@@ -1,7 +1,8 @@
 # Running or joining the API campaign
 
 This is the step-by-step guide for a person or their coding agent to run the API campaign or join one someone else
-started. The tools live on branch `justus/api-automization` only (not `main`). The full reference is the "API
+started. The tools live outside `main`, on the branch of the campaign's tools commit: `emre/improve-pipeline` for
+`ds-low-v3` (version v3) and later, `justus/api-automization` for the campaigns before it. The full reference is the "API
 campaign" section of [the tools README](../../helpers/scripts/triton_pipeline/README.md#the-api-campaign); the
 reasons behind each choice are in [the campaign decision](decisions/2026-12-06-api-campaign.md).
 
@@ -51,9 +52,10 @@ one kernel takes 30 to 45 minutes.
 2. **Your machine.** macOS or Linux (on Windows, WSL), with `git` and [uv](https://docs.astral.sh/uv/) (install
    it with `curl -LsSf https://astral.sh/uv/install.sh | sh`, or `brew install uv`). uv fetches Python 3.12 and the
    database driver itself. Keep the machine awake and online during a run (on a Mac, run under `caffeinate -i`).
-3. **The code.** Clone the fork `emirtom/HPCAgent-Bench` from GitHub, then run `git checkout justus/api-automization`
-   in it.
-   Use the commit the campaign was started from: if yours builds another prompt, `run` refuses and names the commit.
+3. **The code.** Clone the fork `emirtom/HPCAgent-Bench` from GitHub, then run `git checkout emre/improve-pipeline`
+   in it (for a campaign before v3, `justus/api-automization`). Use the commit the campaign was started from: if
+   yours builds another prompt, `run` refuses and names the commit. Already set up for an earlier campaign? Check out
+   the branch, `git pull`, rerun `deploy_tools.sh` (step 6) and `check` (step 7), then join.
 4. **`site.env`.** In `helpers/scripts/triton_pipeline/`, `cp site.env.example site.env` and set `PIPELINE_ROOT`
    to `/scratch/users/<your cluster user>`. The file is git-ignored.
 5. **`keys.env`.** In the same folder, `cp keys.env.example keys.env`, `chmod 600 keys.env`, then fill in:
