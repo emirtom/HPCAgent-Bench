@@ -212,10 +212,13 @@ or checkout change: each attempt is a file in the campaign folder `$PIPELINE_RES
   what a one-shot call cannot do and says how the `Library:` docstring line is checked). Every call is a one-shot
   call with api_smoke's prompt, its shared part first (harness guide, helpers, example kernel), then the task and the
   kernel's files, so a server that caches prompt prefixes reuses about 53K of its 58K characters across kernels;
-  iteration 1 states the goal and the number of attempts. From iteration 2 on, the prompt also carries the best kernel so
-  far with its medians, its `roofline.py report --sha` row and its ncu digest; the latest attempt if it was not the
-  best, with its error log if it failed; and a table of every attempt (hypothesis, outcome, medians). The reply is a
-  `## Hypothesis` paragraph and the module.
+  iteration 1 states the goal. From campaign v3 on, the system message ends with `prompt/knowledge.md` (Triton errors
+  with fixes, reading a validation failure, parallel granularity by dwarf; its HTML comments are stripped). From
+  iteration 2 on, the prompt also carries the best kernel so far with its medians, its `roofline.py report --sha` row
+  and its ncu digest; the latest attempt if it was not the best, with its error log if it failed, the worst
+  offender's coordinates for a numeric mismatch, and its code as a diff against the best (in full when the diff is
+  longer); and a table of every attempt (hypothesis, outcome, medians). The reply is a `## Hypothesis` paragraph and
+  the module. A validation failure where no CPU reference answered is an infrastructure error, never the kernel's.
 - **What counts.** A reply with no code block, or a module the static tests refuse, gets one free retry; if it
   fails again the iteration counts (`no_code`, `static_failed`). Outcomes: `ok`, `validation_failed`, `error`,
   `timeout`, `module_state` (never the best), `no_code`, `static_failed`. Failures of the API, ssh, sync or the

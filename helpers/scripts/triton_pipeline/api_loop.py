@@ -37,9 +37,11 @@ iteration's result.json is written last; a resumed run redoes only the cheap ste
 commit, sync and static tests, the roofline) and reuses what was saved.
 """
 
+import ast
 import contextlib
 import dataclasses
 import datetime
+import difflib
 import hashlib
 import json
 import math
@@ -99,6 +101,25 @@ and the history of all attempts.
 |---|---|---|---|---|---|
 {history}
 """
+
+#: The latest attempt's code when a best exists, as a diff against the best (shown in full when the diff is longer).
+LATEST_DIFF = "Its change against the best kernel (unified diff, best -> this attempt):\n\n```diff\n{diff}```\n\n"
+LATEST_SAME = "Its code is identical to the best kernel's.\n\n"
+#: Where the harness's worst offender lies, from the flat index and the output's shape in the manifest.
+OFFENDER = "The worst offender, index {index} of `{name}` (shape {shape} at preset {preset}), is element {coords}.\n\n"
+
+#: The knowledge base appended to the system message (generic Triton errors with fixes, reading a validation failure,
+#: parallel granularity by dwarf). HTML comments hold its provenance and never reach the model.
+KNOWLEDGE_FILE = HERE / "prompt" / "knowledge.md"
+
+
+def knowledge(path: pathlib.Path = KNOWLEDGE_FILE) -> str:
+    """The knowledge base without its HTML comments."""
+    text = re.sub(r"<!--.*?-->\n?", "", path.read_text(), flags=re.S)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+KNOWLEDGE = knowledge()
 
 RETRY_NO_CODE = "Your reply had no ```python block. Reply again in the format above, with the complete module."
 RETRY_TRUNCATED = (
@@ -257,6 +278,10 @@ def digest_of(output: str) -> str:
     return ""
 
 
+#: The harness's words when no compiled reference answered, so nothing judged the kernel.
+REFERENCE_CRASHED = "no compiled reference answered"
+
+
 def classify(output: str, rows: list[dict[str, Any]], target: str = TARGET) -> tuple[str, dict[str, float | None], str]:
     """(outcome, {preset: median}, error text) of one gpu.sh run. Raises InfraError when the cluster, not the kernel,
     failed (revision check, submit limit)."""
@@ -275,6 +300,10 @@ def classify(output: str, rows: list[dict[str, Any]], target: str = TARGET) -> t
     if failed:
         first = failed[0]
         text = log or str(first.get("reason") or "")
+        if REFERENCE_CRASHED in text and not re.search(r"(numeric|integer) mismatch|non-finite|NaN position", text):
+            # No CPU reference produced an answer to compare with (a setup failure such as the NUMA refusal): the
+            # kernel was never judged, so this is never its outcome.
+            raise InfraError("no reference answer to validate against: " + text.strip()[-300:])
         if "TIMEOUT" in text or "TIMEOUT" in str(first.get("reason")):
             return "timeout", medians, text
         # A comparison line also marks a row parse_harness.py called UNVALIDATED before it knew 1.0.5's wording.
@@ -497,6 +526,91 @@ def describe(tree: pathlib.Path, kernel: str) -> Kernel:
     return Kernel(kernel, kdir.parent.name, module, file.relative_to(tree).as_posix(), file.is_file())
 
 
+def _block(text: str, key: str) -> list[str]:
+    """The indented lines under a top-level ``key:`` of a manifest (no YAML library in the tools' environment)."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if line.rstrip() == f"{key}:":
+            body = []
+            for rest in lines[i + 1 :]:
+                if rest.strip() and not rest.startswith((" ", "#")):
+                    break
+                body.append(rest)
+            return body
+    return []
+
+
+def _shape_value(node: ast.AST, names: Mapping[str, int]) -> int:
+    if isinstance(node, ast.Constant) and isinstance(node.value, int):
+        return node.value
+    if isinstance(node, ast.Name):
+        return names[node.id]
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        return -_shape_value(node.operand, names)
+    if isinstance(node, ast.BinOp):
+        ops = {ast.Add: int.__add__, ast.Sub: int.__sub__, ast.Mult: int.__mul__, ast.FloorDiv: int.__floordiv__}
+        op = ops.get(type(node.op))
+        if op is not None:
+            return op(_shape_value(node.left, names), _shape_value(node.right, names))
+    raise ValueError(ast.dump(node))
+
+
+def output_shape(manifest: str, name: str, preset: str) -> tuple[int, ...] | None:
+    """The shape of manifest argument ``name`` at ``preset``, or None when the manifest does not say it simply."""
+    params: dict[str, int] = {}
+    inside = False
+    for line in _block(manifest, "parameters"):
+        if hit := re.match(r"^  (\w+):\s*(\{.*\})?\s*$", line):
+            inside = hit.group(1) == preset
+            if inside and hit.group(2):
+                params.update({k: int(v) for k, v in re.findall(r"(\w+):\s*(-?\d+)\b", hit.group(2))})
+        elif inside and (hit := re.match(r"^    (\w+):\s*(-?\d+)\s*(#.*)?$", line)):
+            params[hit.group(1)] = int(hit.group(2))
+    for line in _block(manifest, "args"):
+        hit = re.match(rf"^  {re.escape(name)}:\s*\{{.*?shape:\s*\"([^\"]+)\"", line)
+        if hit:
+            try:
+                tree = ast.parse(hit.group(1), mode="eval").body
+                dims = tree.elts if isinstance(tree, ast.Tuple) else [tree]
+                shape = tuple(_shape_value(d, params) for d in dims)
+            except (SyntaxError, ValueError, KeyError):
+                return None
+            return shape if shape and all(d > 0 for d in shape) else None
+    return None
+
+
+def offender_note(error: str, manifest: str) -> str:
+    """The worst offender's coordinates (C order) for the first numeric mismatch in ``error``, or ''."""
+    hit = re.search(r"(\w+): (?:numeric|integer) mismatch: .*?worst offender index (\d+)", error)
+    preset = re.search(r" on the (\w+) dataset", error)
+    if not hit or not preset:
+        return ""
+    name, index = hit.group(1), int(hit.group(2))
+    shape = output_shape(manifest, name, preset.group(1))
+    if shape is None or len(shape) < 2 or index >= math.prod(shape):
+        return ""  # a 1-D output's index is already its coordinate
+    coords, rest = [], index
+    for dim in reversed(shape):
+        coords.append(rest % dim)
+        rest //= dim
+    return OFFENDER.format(
+        index=index,
+        name=name,
+        shape=tuple(shape),
+        preset=preset.group(1),
+        coords=tuple(reversed(coords)),
+    )
+
+
+def code_diff(best: str, latest: str) -> str:
+    """LATEST_DIFF for ``latest`` against ``best`` (or LATEST_SAME); '' when the diff is longer than the code."""
+    lines = list(difflib.unified_diff(best.splitlines(True), latest.splitlines(True), "best", "this attempt", n=3))
+    if not lines:
+        return LATEST_SAME
+    diff = "".join(line if line.endswith("\n") else line + "\n" for line in lines)
+    return LATEST_DIFF.format(diff=diff) if len(diff) < len(latest) else ""
+
+
 def fmt_ms(value: object) -> str:
     return f"{value:.3f}" if isinstance(value, (int, float)) else "-"
 
@@ -539,7 +653,7 @@ def campaign_system(system: str, target: str, report: str) -> str:
         if hits != 1:
             raise ValueError(f"the rules no longer contain /{pattern}/: update api_loop.RULE_EDITS")
         system = new
-    return system
+    return system + "\n\n" + KNOWLEDGE
 
 
 #: The user message's order (part of the prompt hash): see campaign_prompt.
@@ -598,8 +712,10 @@ def build_messages(
                 latest_text += f"It validated but was slower: {target} {fmt_ms(latest['medians'].get(target))} ms.\n\n"
             if latest.get("error"):
                 latest_text += f"What went wrong:\n\n```text\n{latest['error']}\n```\n\n"
-            if best is None and latest.get("code"):
-                latest_text += f"Its code:\n\n```python\n{latest['code']}```\n\n"
+                latest_text += latest.get("offender") or ""
+            if latest.get("code"):
+                diff = code_diff(best["code"], latest["code"]) if best is not None else ""
+                latest_text += diff or f"Its code:\n\n```python\n{latest['code']}```\n\n"
         best_m = best["medians"][target] if best is not None else None
         history = []
         for r in done:
@@ -878,6 +994,9 @@ class Runner:
             record["dtype"] = next((r.get("dtype") for r in rows if r.get("kind") == "harness"), None)
             record["step_seconds"] = step_seconds(out)
             record["ncu"] = ncu_summary(rows)
+            if outcome == "validation_failed":
+                manifest = api_smoke.kernel_dir(self.cfg.base_tree(), self.kernel.name) / f"{self.kernel.name}.yaml"
+                record["offender"] = offender_note(error, manifest.read_text())
             if outcome == "ok":
                 record["digest"] = digest_of(out)
                 record["roofline"] = self.roofline(sha)

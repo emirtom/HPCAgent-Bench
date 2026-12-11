@@ -254,7 +254,7 @@ def prompt_hash() -> str:
     text = "".join(
         (api_smoke.SYSTEM, api_smoke.USER, api_loop.FORMAT, api_loop.FIRST, api_loop.LATER, api_loop.ANALYSIS)
         + tuple(pattern + text for pattern, text in api_loop.RULE_EDITS)
-        + (api_loop.PROMPT_ORDER,)
+        + (api_loop.PROMPT_ORDER, api_loop.LATEST_DIFF, api_loop.LATEST_SAME, api_loop.OFFENDER, api_loop.KNOWLEDGE)
     )
     return hashlib.sha256(text.encode()).hexdigest()[:12]
 

@@ -14,8 +14,9 @@ work, which runs on your student-cluster account. For each kernel, in sequence:
 1. **Claim.** The worker probes the shared Postgres database (Neon), takes the next kernel nobody runs and marks
    it `running` under your name, in one step, so nobody else gets it.
 2. **Prompt.** Iteration 1 gets the harness guide, helpers, an example kernel, the task, the kernel's NumPy
-   reference and manifest. From iteration 2 on, the prompt adds the best kernel so far with its medians, its
-   roofline row and its Nsight Compute digest, the latest failure's log, and a table of every attempt.
+   reference and manifest; from v3 on, the system message ends with the knowledge base `prompt/knowledge.md`. From
+   iteration 2 on, the prompt adds the best kernel so far with its medians, its roofline row and its Nsight Compute
+   digest, the latest attempt (its log, and its code as a diff against the best), and a table of every attempt.
 3. **One LLM call** (Swiss AI platform). The reply is a `## Hypothesis` paragraph and one Python module.
 4. **Commit and sync.** The module becomes a commit (git plumbing, no checkout or branch), synced to your cluster
    checkout `<campaign>-w<k>`.

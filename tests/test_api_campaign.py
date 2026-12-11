@@ -591,6 +591,92 @@ def test_hypothesis_and_classification() -> None:
     assert api_loop.classify(log, [unvalidated])[0] == "validation_failed"
 
 
+def test_a_crashed_reference_is_never_the_kernels_failure() -> None:
+    """ds-low-full counted 27 iterations as validation_failed when no CPU reference had answered (NUMA refusal)."""
+    row = {"kind": "harness", "preset": "S", "status": "FAILED", "median_ms": 1.2, "reason": "x"}
+    crashed = (
+        "REVISION CHECK OK\n== harness log\nVALIDATION FAILED: cov: cov: no compiled reference answered (numba "
+        "reference of cov: RuntimeError: ...)\n== end harness log\n"
+    )
+    with pytest.raises(api_loop.InfraError, match="no reference answer"):
+        api_loop.classify(crashed, [row])
+    # Another reference answered and the kernel was judged wrong: the kernel's failure.
+    judged = crashed.replace("== end", "Triton - default: vs auto: u: numeric mismatch: 3 of 9 elements\n== end")
+    assert api_loop.classify(judged, [row])[0] == "validation_failed"
+
+
+MANIFEST = """name: Toy
+parameters:
+  S:
+    N: 4
+    M: 3  # rows
+  L: {N: 40, M: 30}
+args:
+  u: {shape: "(M + 1, N)", out: true}
+  v: {shape: "(N,)", out: true}
+  w: {shape: "(nblocks, N)", out: true}
+chain_length:
+  u: N
+"""
+
+
+def test_the_worst_offender_gets_its_coordinates() -> None:
+    assert api_loop.output_shape(MANIFEST, "u", "S") == (4, 4)
+    assert api_loop.output_shape(MANIFEST, "u", "L") == (31, 40)
+    assert api_loop.output_shape(MANIFEST, "w", "S") is None  # a name the presets do not give
+    assert api_loop.output_shape(MANIFEST, "missing", "S") is None
+    error = (
+        "***** Testing Triton with toy on the L dataset, datatype float32 *****\nTriton - default: vs auto: u: "
+        "numeric mismatch: 5 of 1240 elements, max rel error 1e-1, LAPACK test ratio 2e2 (threshold 30); worst "
+        "offender index 1239 (got 1.0)"
+    )
+    note = api_loop.offender_note(error, MANIFEST)
+    assert note == "The worst offender, index 1239 of `u` (shape (31, 40) at preset L), is element (30, 39).\n\n"
+    assert api_loop.offender_note(error.replace("u: numeric", "v: numeric"), MANIFEST) == ""  # 1-D: index suffices
+    assert api_loop.offender_note("no mismatch here", MANIFEST) == ""
+
+
+def test_the_latest_attempt_is_shown_against_the_best() -> None:
+    best_code = "".join(f"line {i}\n" for i in range(40))
+    latest_code = best_code.replace("line 20\n", "line twenty\n")
+    kernel = api_loop.Kernel("toy", "structured_grids", "toy", "toy_triton.py", has_ours=False)
+    base = [{"role": "system", "content": api_smoke.system_message(ROOT)}, {"role": "user", "content": "U"}]
+    best = {"iteration": 1, "outcome": "ok", "medians": {"S": 0.1, "L": 2.0}, "code": best_code, "hypothesis": "a"}
+    failed = {
+        "iteration": 2,
+        "outcome": "validation_failed",
+        "medians": {},
+        "code": latest_code,
+        "hypothesis": "b",
+        "error": "u: numeric mismatch",
+        "offender": "The worst offender, index 7 of `u` (shape (2, 4) at preset S), is element (1, 3).\n\n",
+    }
+    user = api_loop.build_messages(base, kernel, [best, failed], 10)[1]["content"]
+    assert "-line 20\n+line twenty\n" in user and "is element (1, 3)" in user
+    assert user.count("line 39") == 1  # only the best's full code; the latest as a diff
+    slower = {**failed, "outcome": "ok", "medians": {"L": 3.0}, "error": "", "offender": ""}
+    assert "-line 20\n+line twenty\n" in api_loop.build_messages(base, kernel, [best, slower], 10)[1]["content"]
+    same = {**slower, "code": best_code}
+    assert api_loop.LATEST_SAME in api_loop.build_messages(base, kernel, [best, same], 10)[1]["content"]
+    rewritten = {**failed, "code": "".join(f"other {i}\n" for i in range(40))}  # a diff longer than the code
+    assert (
+        "Its code:\n\n```python\nother 0" in api_loop.build_messages(base, kernel, [best, rewritten], 10)[1]["content"]
+    )
+
+
+def test_the_knowledge_base_follows_the_rules_without_its_comments() -> None:
+    system = api_loop.campaign_system(api_smoke.system_message(ROOT), "L", "L")
+    assert system.endswith(api_loop.KNOWLEDGE) and "<!--" not in system and "provenance" not in api_loop.KNOWLEDGE
+    assert api_loop.KNOWLEDGE.startswith("# Knowledge base") and "## 3. Parallel granularity by dwarf" in system
+    # Generic only: no kernel of the benchmark is named in it (the campaign is scored on the kernels it was mined from).
+    kernels = {p.name for p in (ROOT / SC).glob("*/*") if p.is_dir() and (p / f"{p.name}.yaml").is_file()}
+    words = set(api_loop.re.findall(r"\b\w+\b", api_loop.KNOWLEDGE.lower()))
+    # Kernel names that are also everyday words or whole algorithm classes (the `.cg` cache modifier, "compute-bound",
+    # factorizations and SpMV named as kinds of dense and sparse work, never as a hint for one kernel).
+    generic = {"cg", "compute", "cholesky", "lu", "spmv"}
+    assert not (kernels & words) - generic, sorted((kernels & words) - generic)
+
+
 @pytest.mark.parametrize(
     ("log", "status", "reason"),
     [

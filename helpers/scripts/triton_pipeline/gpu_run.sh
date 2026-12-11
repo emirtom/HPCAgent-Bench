@@ -42,6 +42,9 @@ HERE=$(cd "$(dirname "$0")" && pwd -P)
 ulimit -c 0
 ulimit -s "$(ulimit -H -s)"
 export OMP_STACKSIZE=512M OMP_THREAD_LIMIT=$(nproc)
+# The job's few cores can span two NUMA domains unevenly (1 + 2); the harness then refuses to grade the CPU reference
+# on per-domain slots, so validation had no answer to compare with. One slot over all the job's cores grades it.
+export HPCAGENT_BENCH_JUDGE_CPU_SLOTS_PER_NODE=1
 : "${PIPELINE_ROOT:?gpu_run.sh: PIPELINE_ROOT not set (gpu.sh passes it)}"
 export PATH=$PIPELINE_ROOT/bin:$PATH UV_CACHE_DIR=$PIPELINE_ROOT/.cache/uv
 cd "$CHECKOUT" || { echo "REVISION CHECK FAILED: no checkout $CHECKOUT"; exit 2; }
