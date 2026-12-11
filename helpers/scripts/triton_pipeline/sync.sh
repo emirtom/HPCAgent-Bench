@@ -8,6 +8,9 @@
 #
 # Creates $PIPELINE_BATCHES/<batch-name> (site.sh) on first use, then fetches the bundle,
 # checks out the SHA detached and runs uv sync --extra nvgpu, leaving a clean tree. Never pushes anywhere else.
+# Scratch has a file quota (512,000 on the student cluster): the bundle holds only the commits the checkout lacks
+# (the full history, about 70 MB, on first use), is deleted once fetched, and the venv hardlinks uv's cache, so a
+# checkout costs about 13,000 files instead of 71,000.
 # Prints "SYNCED <checkout> <sha>" on success.
 set -euo pipefail
 
@@ -22,19 +25,32 @@ REMOTE_DIR=$PIPELINE_BATCHES/$BATCH
 BUNDLE_LOCAL=$(mktemp -d)/$BATCH.bundle
 # A bundle needs a ref: a private one per batch (refs/pipeline/<batch>), never a branch.
 git -C "$REPO" update-ref "refs/pipeline/$BATCH" "$SHA"
-git -C "$REPO" bundle create -q "$BUNDLE_LOCAL" "refs/pipeline/$BATCH"
-ssh "$PIPELINE_SSH" "mkdir -p $PIPELINE_BATCHES/bundles"
-scp -q "$BUNDLE_LOCAL" "$PIPELINE_SSH:$PIPELINE_BATCHES/bundles/$BATCH.bundle"
+# What the checkout has already: its HEAD, when this repository knows that commit.
+THERE=$(ssh "$PIPELINE_SSH" "mkdir -p $PIPELINE_BATCHES/bundles && git -C $REMOTE_DIR rev-parse -q --verify HEAD 2>/dev/null || true")
+if [ -n "$THERE" ] && git -C "$REPO" merge-base --is-ancestor "$SHA" "$THERE" 2>/dev/null; then
+  : # the checkout has the commit: nothing to send
+elif [ -n "$THERE" ] && git -C "$REPO" cat-file -e "$THERE^{commit}" 2>/dev/null; then
+  git -C "$REPO" bundle create -q "$BUNDLE_LOCAL" "refs/pipeline/$BATCH" "^$THERE"
+else
+  git -C "$REPO" bundle create -q "$BUNDLE_LOCAL" "refs/pipeline/$BATCH"
+fi
+if [ -f "$BUNDLE_LOCAL" ]; then
+  scp -q "$BUNDLE_LOCAL" "$PIPELINE_SSH:$PIPELINE_BATCHES/bundles/$BATCH.bundle"
+fi
 rm -rf "$(dirname "$BUNDLE_LOCAL")"
 ssh "$PIPELINE_SSH" bash -s -- "$REMOTE_DIR" "$SHA" "$BATCH" "$PIPELINE_ROOT" <<'EOF'
 set -euo pipefail
 dir=$1 sha=$2 batch=$3 root=$4
 bundle=$root/batches/bundles/$batch.bundle
-export PATH=$root/bin:$PATH UV_CACHE_DIR=$root/.cache/uv
+# Hardlinks from the cache share its files' inodes (uv copied by default here: 71,000 files per checkout).
+export PATH=$root/bin:$PATH UV_CACHE_DIR=$root/.cache/uv UV_LINK_MODE=hardlink
 if [ ! -d "$dir/.git" ]; then
   git init -q "$dir"
 fi
-git -C "$dir" fetch -q "$bundle" "+refs/pipeline/$batch:refs/pipeline/$batch"
+if [ -f "$bundle" ]; then
+  git -C "$dir" fetch -q "$bundle" "+refs/pipeline/$batch:refs/pipeline/$batch"
+  rm -f "$bundle"
+fi
 git -C "$dir" checkout -q --detach "$sha"
 # Every time, not only on a fresh clone: a checkout moved to another release (1.0.0 to 1.0.5) must not keep the old
 # packages. uv sync is a no-op when the environment already matches uv.lock.

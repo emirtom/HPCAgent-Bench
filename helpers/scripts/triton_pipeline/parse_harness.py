@@ -23,7 +23,12 @@ if dtype == "fp32-if-allowed":
     hit = re.search(r"\bdatatype (float32|float64)\b", log)
     dtype = hit.group(1) if hit else dtype
 medians = [float(m) for m in re.findall(LABELS[framework] + r"(?!\w).*?median:\s*([0-9.]+)\s*ms", log)]
-if "VALIDATION FAILED" in log or "FAIL" in log.replace("FAILED", "FAIL") and "SUCCESS" not in log:
+# Under -e, 1.0.5 prints a failed comparison as "<framework> - <impl>: vs <oracle>: <output>: <detail>" (no
+# "VALIDATION FAILED"), a comparison that raised as "Failed to run <framework> validation.", and a later call that
+# disagrees as "later call did not validate", even after the first call's "validation: SUCCESS".
+FAILED_CHECK = re.compile(r".*(?:: vs \w+: |^Failed to run .* validation\.|did not validate).*", re.M)
+check = FAILED_CHECK.search(log)
+if "VALIDATION FAILED" in log or check or "FAIL" in log.replace("FAILED", "FAIL") and "SUCCESS" not in log:
     status = "FAILED"
 elif "SUCCESS" in log:
     status = "SUCCESS"
@@ -33,8 +38,14 @@ else:
     status = "ERROR"
 reason = ""
 if status != "SUCCESS":
-    hit = re.search(r"(VALIDATION FAILED.*|[A-Za-z]*Error:.*)", log)
-    reason = hit.group(1)[:300] if hit else log.strip().splitlines()[-1][:300] if log.strip() else "no output"
+    hit = re.search(r"(VALIDATION FAILED.*|[A-Za-z]*Error:.*)", log) or check
+    reason = (
+        hit.group(hit.lastindex or 0).strip()[:300]
+        if hit
+        else log.strip().splitlines()[-1][:300]
+        if log.strip()
+        else "no output"
+    )
 row = {
     "kind": "harness",
     "kernel": kernel,

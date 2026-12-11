@@ -186,6 +186,8 @@ MEM_ZERO_EXEMPT = {
     # Euler (ETH): its cli_filter rejects any per-node memory request, --mem=0 included ("Requesting memory by
     # node is not supported. Use --mem-per-cpu."), even when the command line also passes --mem-per-cpu.
     "helpers/scripts/triton_pipeline/euler_cpu_baseline.sbatch",
+    "helpers/scripts/triton_pipeline/euler_numba_diag.sbatch",
+    "helpers/scripts/triton_pipeline/euler_numba_diag2.sbatch",
 }
 
 
@@ -441,6 +443,11 @@ SITE_ALLOW = {
     "tests/test_iteration_counts.py": "fixtures of recorded keys",
     "tests/test_harbor_images.py": "asserts a generated Harbor task names no storage mount",
     "tests/test_check_repo_rules.py": "synthetic offenders for this check",
+    "helpers/scripts/triton_pipeline/providers.toml": "the LLM providers' API endpoints the pipeline may call",
+    "helpers/scripts/triton_pipeline/README.md::swissai.svc.cscs.ch": "where to get the Swiss AI platform's key",
+    "docs/triton_pipeline/decisions/2026-12-05-llm-provider-layer.md::swissai.svc.cscs.ch": (
+        "a dated decision (append only) naming the provider it chose"
+    ),
     "containers/inference/serve-private.sbatch::PRESET_PARTITION=mi300": (
         "MI300A serving recipe: the preset is the hardware, checked against its partition"
     ),
@@ -534,6 +541,10 @@ FILE_ROOT_ALLOW = {
     "hpcagent_bench/harness/judge_web_search.py": "loaded by file path (containers/images/tools_launch_check.py)",
     "containers/images/verify_image.py": "runs inside an image, where hpcagent_bench may be absent",
     "tests/test_check_repo_rules.py": "synthetic offenders for this rule",
+    "tests/test_api_campaign.py": "tests standard-library tools that run without the package (Linux-only lockfile)",
+    "tests/test_campaign_db.py": "tests standard-library tools that run without the package (Linux-only lockfile)",
+    "tests/test_api_smoke.py": "tests standard-library tools that run without the package (Linux-only lockfile)",
+    "tests/test_llm_api.py": "tests standard-library tools that run without the package (Linux-only lockfile)",
 }
 #: The agent package ships into images without ``hpcagent_bench``; its own roots are its own.
 FILE_ROOT_EXEMPT_PREFIXES = ("agent/", "hpcagent_bench/benchmarks/")

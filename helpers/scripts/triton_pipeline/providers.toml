@@ -1,0 +1,26 @@
+# Copyright 2026 ETH Zurich and the HPCAgent-Bench authors.
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# LLM providers for llm_api.py. Each one is an OpenAI-compatible endpoint (/chat/completions): base_url and the
+# environment variable that holds the API key. The key itself never goes in this file. Pick a provider with
+# provider= / --provider or PIPELINE_AGENT_PROVIDER, and the model per run; `llm_api.py models` lists what a
+# provider's key can use.
+#
+# A provider of your own: add a table here, or pass base_url and api_key_env.
+
+default = "swissai"
+
+[providers.swissai]
+# The Swiss AI research platform: one gateway over CSCS L1 (model ids CSCS-Inference/...), EPFL RCP (RCP-AIaaS/...)
+# and models launched on Slurm (SwissAI-Research/... or <username>/...). Key: https://serving.swissai.svc.cscs.ch
+base_url = "https://api.swissai.svc.cscs.ch/v1"
+api_key_env = "SWISSAI_RESEARCH_API_KEY"
+
+[providers.openai]
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+
+[providers.anthropic]
+# Anthropic's OpenAI SDK compatibility endpoint (Claude models, tool calls included).
+base_url = "https://api.anthropic.com/v1"
+api_key_env = "ANTHROPIC_API_KEY"

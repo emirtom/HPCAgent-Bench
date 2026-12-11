@@ -30,6 +30,9 @@ Agent instructions: [`.claude/agents/kernel-implementer.md`](../../.claude/agent
 2. Read STATUS.md, then skim `decisions/` and `known-issues/`.
 3. Create your own branch from `main` (below) and work there.
 
+To run or join the API campaign (branch `justus/api-automization`), follow [api-campaign.md](api-campaign.md), or
+say "join the campaign" or run `/api-campaign` in Claude Code.
+
 To implement kernels, open Claude Code in the repository and say "continue implementation" or run `/triton-batch`
 (optionally with kernels: `/triton-batch hotspot,srad`). It reads this folder, picks and claims a batch, runs the
 implementer and the reviewer, and brings the batch back to you for the merge.

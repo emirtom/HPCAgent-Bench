@@ -234,3 +234,4 @@ tests/data/*.db.lock
 
 # The Triton pipeline's per-person settings (helpers/scripts/triton_pipeline/site.sh).
 helpers/scripts/triton_pipeline/site.env
+helpers/scripts/triton_pipeline/keys.env

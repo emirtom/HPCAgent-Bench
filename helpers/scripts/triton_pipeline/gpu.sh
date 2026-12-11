@@ -7,6 +7,7 @@
 #
 #   gpu.sh [-t MINUTES] <batch-name> <sha> <kernel> <step> [<step> ...]
 #
+# PIPELINE_STOP_ON_FAIL=1 (exported) is passed on to gpu_run.sh: stop at the first harness step that fails.
 # -t defaults to 5 (short checks: S, preset:M:float32, probe:M, ncu:M). Use -t 30 for the `default` step.
 # The QOS allows 3 submitted jobs per user; when srun is refused for that limit (or the GPUs are busy), this
 # waits and retries for up to 30 minutes instead of failing.
@@ -25,7 +26,7 @@ CHECKOUT=$PIPELINE_BATCHES/$BATCH
 STEP_TIMEOUT=$(( MIN * 60 - 60 ))
 for attempt in $(seq 1 60); do
   out=$(ssh -o BatchMode=yes "$PIPELINE_SSH" \
-    "srun --gpus 5060ti:1 -A $PIPELINE_ACCOUNT -t $MIN bash --login -c 'STEP_TIMEOUT=$STEP_TIMEOUT PIPELINE_ROOT=$PIPELINE_ROOT bash $PIPELINE_TOOLS/gpu_run.sh $CHECKOUT $SHA $KERNEL $*'" 2>&1)
+    "srun --gpus 5060ti:1 -A $PIPELINE_ACCOUNT -t $MIN bash --login -c 'STEP_TIMEOUT=$STEP_TIMEOUT PIPELINE_STOP_ON_FAIL=${PIPELINE_STOP_ON_FAIL:-0} PIPELINE_ROOT=$PIPELINE_ROOT bash $PIPELINE_TOOLS/gpu_run.sh $CHECKOUT $SHA $KERNEL $*'" 2>&1)
   if grep -q -e "QOSMaxSubmitJobPerUserLimit" -e "Job violates accounting/QOS policy" <<<"$out"; then
     echo "gpu.sh: submit limit reached (3 jobs per user); retry $attempt in 30 s" >&2
     sleep 30
