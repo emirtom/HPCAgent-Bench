@@ -170,7 +170,10 @@ def repo(tmp_path: pathlib.Path) -> pathlib.Path:
     main = tmp_path / "main"
     sc = main / SC
     write(main / api_smoke.AGENT, (ROOT / api_smoke.AGENT).read_text())
-    write(main / api_smoke.AUTHORING, "# Authoring Triton kernels\n")
+    write(
+        main / api_smoke.AUTHORING,
+        "# Authoring Triton kernels\n\n## Precision\n\nValidate at float64.\n\n## Check and time it\n\n-d float64\n",
+    )
     write(main / api_smoke.HELPERS, "def powers_of_2(): ...\n")
     write(main / api_smoke.PILOT, "# THE PILOT\n")
     write(main / api_smoke.PILOT_FALLBACK, "# THE FALLBACK PILOT\n")
@@ -1202,3 +1205,33 @@ def test_finishing_completes_the_kernels_in_hand_and_takes_no_new_one(
     assert (folder / "toy" / "summary.json").exists() and not (folder / "toy2").exists()
     assert shared["kernels"]["toy2"]["status"] == "pending"
     assert "finishing: no new kernels" in (folder / "campaign.log").read_text()
+
+
+def test_the_prompt_names_the_precision_the_kernel_runs_at(
+    repo: pathlib.Path, tools: pathlib.Path, tmp_path: pathlib.Path
+) -> None:
+    """fp32-if-allowed, as the harness resolves it: a manifest without allowed_precisions runs at float32."""
+    assert api_loop.run_dtype("name: x\n")[0] == "float32"
+    assert api_loop.run_dtype("allowed_precisions: [fp64, fp32]\n")[0] == "float32"
+    assert api_loop.run_dtype("allowed_precisions:\n- fp64\n# a note\nnext: 1\n") == (
+        "float64",
+        "its manifest's `allowed_precisions` are fp64, without fp32",
+    )
+    assert api_loop.allowed_precisions("allowed_precisions:\n  - fp64\n  - fp32\n") == ("fp64", "fp32")
+    user = api_loop.campaign_prompt(config(repo, tools, tmp_path).base_tree(), "toy")[1]["content"]
+    assert "Validate at float64" not in user and "-d float64" not in user
+    assert "This campaign validates and times every kernel at `fp32-if-allowed`" in user
+    assert "Precision: this run validates and times this kernel at **float32**" in user
+    assert user.index("Precision: this run") < user.index("## The kernel: manifest")
+    with pytest.raises(ValueError, match="Precision"):
+        api_loop.campaign_authoring("# Authoring\n\n## Check and time it\n\nx\n")
+
+
+def test_every_benchmark_manifest_resolves_like_the_harness() -> None:
+    """api_loop.run_dtype against hpcagent_bench.spec.kernel_datatype on the real manifests."""
+    spec = pytest.importorskip("hpcagent_bench.spec")
+    for manifest in sorted((ROOT / SC).glob("*/*/*.yaml")):
+        if manifest.stem != manifest.parent.name:
+            continue
+        want = spec.kernel_datatype(manifest.stem, "fp32-if-allowed")
+        assert api_loop.run_dtype(manifest.read_text())[0] == want, manifest.stem

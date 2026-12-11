@@ -660,18 +660,89 @@ def campaign_system(system: str, target: str, report: str) -> str:
 PROMPT_ORDER = "harness, helpers, example, task, manifest, initializer, reference, analysis, format"
 
 
+#: docs/triton_authoring.md's sections that contradict the campaign (from v3b on): its "Precision" section tells a
+#: scientific baseline to validate at float64, and "Check and time it" shows `-d float64` commands, while the campaign
+#: runs `fp32-if-allowed`. In ds-low-full, kernels whose manifest has no `allowed_precisions` ran at float32 while the
+#: model often designed for float64. Each section is replaced, from its heading to the next one.
+AUTHORING_EDITS = (
+    (
+        "## Precision",
+        "## Precision\n\nThis campaign validates and times every kernel at `fp32-if-allowed`: float32 where the "
+        "kernel's manifest lists `fp32` under `allowed_precisions` (a manifest without that line allows fp64 and fp32, "
+        "so it runs at float32), else float64. The task names the precision this kernel runs at: design and optimize "
+        "for that one. The module must still work at both float32 and float64 (no float32-only calls such as "
+        "`tl.div_rn` or `tl.sqrt_rn`; the helpers' `div_rn` and `sqrt_rn` round correctly in both): accumulate in the "
+        "element type of the tensors (`x.dtype.element_ty`), and do not rely on `tl.dot` for fp64: the shared "
+        "`matmul` helper reduces fp64 products without it.",
+    ),
+    (
+        "## Check and time it",
+        "## Check and time it\n\nThe campaign runs every check for you: the static tests, then validation at preset S, "
+        "timing and Nsight Compute at L, all at the precision the task names.",
+    ),
+)
+#: The task's line on this kernel's precision.
+TASK_PRECISION = "Precision: this run validates and times this kernel at **{dtype}** ({why})."
+
+
+def allowed_precisions(manifest: str) -> tuple[str, ...] | None:
+    """The manifest's ``allowed_precisions`` (flow ``[a, b]`` or block ``- a`` lines), or None without that key."""
+    lines = manifest.splitlines()
+    for i, line in enumerate(lines):
+        if hit := re.match(r"^allowed_precisions:\s*(.*?)\s*(#.*)?$", line):
+            if hit.group(1):
+                return tuple(re.findall(r"[\w]+", hit.group(1)))
+            items = []
+            for rest in lines[i + 1 :]:
+                if item := re.match(r"^\s*-\s*(\w+)", rest):
+                    items.append(item.group(1))
+                elif rest.strip() and not rest.lstrip().startswith("#"):
+                    break
+            return tuple(items)
+    return None
+
+
+def run_dtype(manifest: str) -> tuple[str, str]:
+    """(dtype, why) under `fp32-if-allowed`, as ``hpcagent_bench.spec.kernel_datatype`` resolves it: float32 when
+    ``fp32`` is allowed, and a manifest without ``allowed_precisions`` allows fp64 and fp32."""
+    allowed = allowed_precisions(manifest)
+    if allowed is None:
+        return "float32", "its manifest has no `allowed_precisions`, so fp64 and fp32 are allowed"
+    if "fp32" in allowed:
+        return "float32", f"its manifest's `allowed_precisions` are {', '.join(allowed)}"
+    return "float64", f"its manifest's `allowed_precisions` are {', '.join(allowed)}, without fp32"
+
+
+def campaign_authoring(text: str) -> str:
+    """docs/triton_authoring.md with AUTHORING_EDITS applied; raises when a section went missing."""
+    for heading, replacement in AUTHORING_EDITS:
+        pattern = rf"^{re.escape(heading)}\n.*?(?=^## |\Z)"
+        text, hits = re.subn(pattern, replacement + "\n\n", text, flags=re.S | re.M)
+        if hits != 1:
+            raise ValueError(
+                f"triton_authoring.md no longer has one {heading!r} section: update api_loop.AUTHORING_EDITS"
+            )
+    return text.strip()
+
+
 def campaign_prompt(tree: pathlib.Path, kernel: str) -> list[dict[str, str]]:
     """api_smoke's prompt with the material every kernel shares first (how the harness calls a module, the helpers,
     the example kernel) and the task and the kernel's own files after it, so a server that caches prompt prefixes can
-    reuse the system message and the shared block across kernels and iterations."""
+    reuse the system message and the shared block across kernels and iterations. The authoring guide's precision
+    sections are the campaign's (AUTHORING_EDITS), and the task names the precision this kernel runs at."""
     sections = api_smoke.USER.split("\n\n## ")
     if len(sections) != 7 or not sections[1].startswith("How the harness calls"):
         raise ValueError("api_smoke.USER changed its sections: update api_loop.campaign_prompt")
     task, shared, own = sections[0], sections[1:4], sections[4:]
-    user = "\n\n## ".join(["## " + shared[0], *shared[1:], "Your task\n\n" + task, *own])
+    user = "\n\n## ".join(["## " + shared[0], *shared[1:], "Your task\n\n" + task + "\n\n{precision}", *own])
+    fields = api_smoke.prompt_fields(tree, kernel)
+    dtype, why = run_dtype((api_smoke.kernel_dir(tree, kernel) / f"{kernel}.yaml").read_text())
+    fields.update(
+        authoring=campaign_authoring(fields["authoring"]), precision=TASK_PRECISION.format(dtype=dtype, why=why)
+    )
     return [
         {"role": "system", "content": api_smoke.system_message(tree)},
-        {"role": "user", "content": user.format(**api_smoke.prompt_fields(tree, kernel))},
+        {"role": "user", "content": user.format(**fields)},
     ]
 
 

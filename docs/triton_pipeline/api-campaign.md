@@ -2,7 +2,7 @@
 
 This is the step-by-step guide for a person or their coding agent to run the API campaign or join one someone else
 started. The tools live outside `main`, on the branch of the campaign's tools commit: `emre/improve-pipeline` for
-`ds-low-v3` (version v3) and later, `justus/api-automization` for the campaigns before it. The full reference is the "API
+`ds-low-v3b` (version v3b) and later, `justus/api-automization` for the campaigns before it. The full reference is the "API
 campaign" section of [the tools README](../../helpers/scripts/triton_pipeline/README.md#the-api-campaign); the
 reasons behind each choice are in [the campaign decision](decisions/2026-12-06-api-campaign.md).
 

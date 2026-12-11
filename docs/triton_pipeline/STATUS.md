@@ -63,9 +63,11 @@ Since 2026-12-03 ([decisions/2026-12-03-experiment-best-of-10-vs-pipeline.md](de
   `ds-low-full` (tagged v1, Justus's prompt of 7d1e0973f, DeepSeek V4.1 Flash at low effort, 10 iterations, all 150
   kernels done 2026-12-10): 140 kernels validated at least once, 130 have a report, 12 of the 13 comparable kernels
   beat our file by non-overlapping intervals at L (our files were tuned at M). `ds-flash-1` (v1, 5 iterations) was
-  abandoned at 48 kernels; `effort-high-a` was stopped and its kernels released. Next: campaign `v3` on 24 kernels
-  with richer feedback and a knowledge base ([decisions/2026-12-11-api-campaign-v3.md](decisions/2026-12-11-api-campaign-v3.md)),
-  then side A of the main experiment with v3's attempt-1 prompt.
+  abandoned at 48 kernels; `effort-high-a` was stopped and its kernels released. Running: campaign `ds-low-v3b` (v3b) on 24 kernels
+  with richer feedback, a knowledge base and each kernel's precision named
+  ([decisions/2026-12-11-api-campaign-v3.md](decisions/2026-12-11-api-campaign-v3.md),
+  [decisions/2026-12-11-api-campaign-v3b-precision.md](decisions/2026-12-11-api-campaign-v3b-precision.md); `ds-low-v3`
+  was abandoned after one iteration). Then side A of the main experiment with v3b's attempt-1 prompt.
 - **New kernel batches** (`/triton-batch`): nobody is assigned for now; the 158 open kernels wait.
 
 ## Open questions in the experiment

@@ -12,7 +12,7 @@ campaign's name.
 Before running anything:
 
 1. Check the branch holds the campaign's tools commit and the working tree is clean: `emre/improve-pipeline` for
-   `ds-low-v3` (v3) and later, `justus/api-automization` for earlier campaigns (the tools are not on `main`).
+   `ds-low-v3b` (v3b) and later, `justus/api-automization` for earlier campaigns (the tools are not on `main`).
 2. Run `uv run --no-project --python 3.12 helpers/scripts/triton_pipeline/api_campaign.py check --campaign <name>`.
    It tests Neon, the LLM platform and the cluster without printing secrets. For each `FAIL` line, tell the user
    which setup step of the guide fixes it. Also check `grep -c '^CAMPAIGN_RUNNER=.' keys.env` prints 1 (in that

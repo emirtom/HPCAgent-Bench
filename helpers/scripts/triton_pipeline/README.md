@@ -219,6 +219,8 @@ or checkout change: each attempt is a file in the campaign folder `$PIPELINE_RES
   offender's coordinates for a numeric mismatch, and its code as a diff against the best (in full when the diff is
   longer); and a table of every attempt (hypothesis, outcome, medians). The reply is a `## Hypothesis` paragraph and
   the module. A validation failure where no CPU reference answered is an infrastructure error, never the kernel's.
+  From v3b on, the task names the precision the kernel runs at (`fp32-if-allowed`, resolved like the harness), and
+  the authoring guide's float64 "Precision" and "Check and time it" sections are replaced (`AUTHORING_EDITS`).
 - **What counts.** A reply with no code block, or a module the static tests refuse, gets one free retry; if it
   fails again the iteration counts (`no_code`, `static_failed`). Outcomes: `ok`, `validation_failed`, `error`,
   `timeout`, `module_state` (never the best), `no_code`, `static_failed`. Failures of the API, ssh, sync or the
