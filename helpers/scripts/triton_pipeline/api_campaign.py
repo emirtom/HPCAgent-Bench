@@ -50,6 +50,7 @@ import os
 import pathlib
 import queue
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -382,6 +383,35 @@ def fill_settings(args: argparse.Namespace, known: dict[str, Any] | None) -> Non
         args.version = VERSION
 
 
+def remove_checkouts(
+    args: argparse.Namespace, tools: pathlib.Path, folder: pathlib.Path, kernels: Sequence[str], *, ended_dry: bool
+) -> None:
+    """--cleanup: delete this campaign's cluster checkouts ``<campaign>-w1..N`` (about 13,000 files each on the
+    student cluster's file quota) once the queue has nothing left for this runner and every kernel this folder
+    started is finished. Results live in the campaign folder, and a later ``run`` rebuilds a missing checkout, so
+    this loses nothing; a stopped or paused run, or one with an unfinished kernel, keeps its checkouts."""
+    unfinished = [
+        k for k in kernels if any((folder / k).glob("iter*/result.json")) and not (folder / k / "summary.json").exists()
+    ]
+    if not ended_dry or unfinished:
+        why = "the run was stopped or paused" if not ended_dry else "unfinished: " + " ".join(unfinished)
+        print(f"cleanup: checkouts kept ({why})", file=sys.stderr)
+        return
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", args.campaign):
+        print(f"cleanup: unusual campaign name {args.campaign!r}; checkouts kept", file=sys.stderr)
+        return
+    env = api_loop.site_env(tools)
+    slots = [f"{env['PIPELINE_BATCHES']}/{args.campaign}-w{k}" for k in range(1, MAX_WORKERS + 1)]
+    command = "rm -rf " + " ".join(shlex.quote(s) for s in slots)
+    done = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", env["PIPELINE_SSH"], command], capture_output=True, text=True, check=False
+    )
+    if done.returncode == 0:
+        print(f"cleanup: removed {args.campaign}-w1..{MAX_WORKERS} on {env['PIPELINE_SSH']}", file=sys.stderr)
+    else:
+        print(f"cleanup: ssh exited {done.returncode}: {(done.stderr or done.stdout).strip()[-300:]}", file=sys.stderr)
+
+
 def cmd_run(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path, folder: pathlib.Path) -> int:
     board = Board(folder / "campaign.log")
     db = open_database(args, board.note) if args.db else None
@@ -513,6 +543,7 @@ def cmd_run(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path, f
             + ", ".join(f"{k} {v}" for k, v in sorted(counts.items()))
         )
     started = [0]  # kernels this run has taken, for --max-kernels
+    drained = threading.Event()  # set when the queue had no kernel left for this runner (for --cleanup)
 
     def upload(kernel: str) -> None:
         if db is not None:
@@ -540,6 +571,7 @@ def cmd_run(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path, f
                 try:
                     kernel = work.get_nowait()
                 except queue.Empty:
+                    drained.set()
                     return None
                 if not finishing() or any((folder / kernel).glob("iter*/result.json")):
                     return kernel
@@ -552,6 +584,8 @@ def cmd_run(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path, f
                         tried.add(kernel)
                 if kernel is not None:
                     board.note(f"{kernel}: marked running in the database")
+                else:
+                    drained.set()
                 return kernel
             except campaign_db.DatabaseError as e:
                 board.note(f"database: no claim ({e}); trying again in {wait:.0f} s")
@@ -601,6 +635,8 @@ def cmd_run(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path, f
                 future.result()
     finally:
         signal.signal(signal.SIGINT, previous)
+    if args.cleanup:
+        remove_checkouts(args, tools, folder, kernels, ended_dry=drained.is_set() and not stop())
     if db is not None:
         try:
             counts = db.progress(args.campaign)
@@ -946,6 +982,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     p.add_argument("--base", help="commit every attempt is made on (default origin/main; kept on resume)")
     p.add_argument("--limit", type=int, help="select: keep only the first N kernels (a pilot)")
+    p.add_argument(
+        "--cleanup",
+        action="store_true",
+        help="run: once no kernel is left for this runner, delete its cluster checkouts <campaign>-w* (results stay)",
+    )
     p.add_argument("--force", action="store_true", help="select: rewrite kernels.txt; run: accept new settings")
     p.add_argument("--retry-wait", type=float, default=60.0, help=argparse.SUPPRESS)
     p.add_argument("--no-preflight", action="store_true", help="run: skip the check of the cluster's tools")

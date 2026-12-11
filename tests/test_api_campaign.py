@@ -257,16 +257,32 @@ class Server:
                 with server.lock:
                     server.requests.append(body)
                     text = server.replies.pop(0) if server.replies else GOOD
+                usage = {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 50,
+                    "completion_tokens_details": {"reasoning_tokens": 20},
+                    "prompt_tokens_details": {"cached_tokens": 60},
+                }
+                if body.get("stream"):  # server-sent events: reasoning, the text in two pieces, then the usage
+                    half = len(text) // 2
+                    events = [
+                        {"model": "served", "choices": [{"delta": {"reasoning_content": "think"}}]},
+                        {"model": "served", "choices": [{"delta": {"content": text[:half]}}]},
+                        {"model": "served", "choices": [{"delta": {"content": text[half:]}, "finish_reason": "stop"}]},
+                        {"model": "served", "choices": [], "usage": usage},
+                    ]
+                    data = "".join(f"data: {json.dumps(e)}\n\n" for e in events).encode() + b"data: [DONE]\n\n"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
                 data = json.dumps(
                     {
                         "model": "served",
                         "choices": [{"message": {"content": text}, "finish_reason": "stop"}],
-                        "usage": {
-                            "prompt_tokens": 100,
-                            "completion_tokens": 50,
-                            "completion_tokens_details": {"reasoning_tokens": 20},
-                            "prompt_tokens_details": {"cached_tokens": 60},
-                        },
+                        "usage": usage,
                     }
                 ).encode()
                 self.send_response(200)
@@ -772,6 +788,22 @@ def test_setup_failures_of_the_static_tests_are_not_the_kernels_fault(
     assert run(config(repo, tools, tmp_path, iterations=1, infra_retries=2)) is None
     assert json.loads((tmp_path / "res/toy/state.json").read_text())["status"] == "infra_error"
     assert len(llm.requests) == 1  # no retry prompt blamed the model
+
+
+def test_llm_calls_are_streamed_and_keep_text_and_token_counts(
+    repo: pathlib.Path, tools: pathlib.Path, state: pathlib.Path, llm: Server, tmp_path: pathlib.Path
+) -> None:
+    summary = run(config(repo, tools, tmp_path, iterations=1))
+    assert summary["outcomes"] == ["ok"]
+    assert llm.requests and all(r["stream"] is True for r in llm.requests)
+    saved = json.loads((tmp_path / "res/toy/iter1/call0.json").read_text())
+    assert saved["text"] == GOOD and saved["reasoning_chars"] == len("think")
+    assert (saved["prompt_tokens"], saved["completion_tokens"], saved["reasoning_tokens"], saved["cached_tokens"]) == (
+        100,
+        50,
+        20,
+        60,
+    )
 
 
 def test_a_truncated_reply_is_asked_to_be_shorter(

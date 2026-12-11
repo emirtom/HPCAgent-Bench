@@ -693,6 +693,10 @@ class Runner:
                     max_tokens=self.cfg.max_tokens,
                     reasoning_effort=self.cfg.reasoning_effort,
                     tag=tag,
+                    # Streamed, so a slow but working server is never cut off: the call fails only after llm_api's
+                    # idle_s without a new piece, not after timeout_s for the whole answer (a long reply on a busy
+                    # server used to time out at 900 s and be thrown away). Same request, same reply text.
+                    stream=lambda _piece: None,
                 ),
             )
 
