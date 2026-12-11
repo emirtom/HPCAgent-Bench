@@ -2,9 +2,11 @@
 
 Date: 2026-12-11
 
-Prepared on branch `emre/prompt-v4`, not run yet; it waits until `ds-low-v3b` has finished, since any prompt change
-alters the prompt hash (v4: `3d06b7401e3b`, v3b: `0d6115450754`) and a `ds-low-v3b` runner on v4 tools would be
-refused. Who: Emre. Changes against v3b:
+Runs as `ds-low-v4` (version v4, prompt hash `3d06b7401e3b`), with `ds-low-v3b`'s settings, on its 24 kernels
+minus the five that correct code cannot pass at L (kmeans, fft_3d, adi, fv3_xppm, fv3_dycore;
+`known-issues/campaign-l-validation-unreachable.md`): 19 kernels. `ds-low-v3b` is abandoned in its favour: its run was
+stopped with 3 kernels done (kmeans, nbody, fft_3d), 3 skipped and 18 marked `abandoned` in the database, so nobody
+continues it; its rows stay. Side A uses v4's attempt-1 prompt. Who: Emre. Changes against v3b:
 
 - **Repeated failures are named.** The latest attempt's analysis says "It failed exactly as attempts 4 and 6 did
   (...): the changes since then did not remove this failure." when its failure matches an earlier attempt's: the same
@@ -25,7 +27,8 @@ the model attributed it to float32 chaos, though two correct float32 summation o
 tolerance there (`known-issues/campaign-l-validation-unreachable.md`). The three errors are the recurring ones in
 `ds-low-v3b` that the v3 knowledge base does not cover.
 
-Comparison: a v4 campaign compared with `ds-low-v3b` on the same kernels and settings measures both changes together
-(one combined run, as for v3). The knowledge base is in the system message, so attempt 1 changes too: Side A (best
-of 10) must use the attempt-1 prompt of whichever sequential campaign it is compared with. Measurement changes
-(per-attempt timed runs, 20 runs at L) are not part of v4.
+Comparison: `ds-low-v4` against `ds-low-full` on the same 19 kernels measures all of v3, v3b and v4's prompt changes
+together; v3b's three finished kernels are not a comparison (two of them are unreachable at L). The knowledge base
+is in the system message, so attempt 1 changes too: Side A (best of 10) must use the attempt-1 prompt of whichever
+sequential campaign it is compared with. Measurement changes (per-attempt timed runs, 20 runs at L) are not part of
+v4.
