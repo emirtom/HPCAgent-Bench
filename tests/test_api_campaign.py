@@ -667,6 +667,47 @@ def test_the_latest_attempt_is_shown_against_the_best() -> None:
     )
 
 
+def test_a_repeated_failure_is_named() -> None:
+    mismatch = (
+        "***** Testing Triton with toy on the L dataset, datatype float32 *****\n"
+        "Triton - default: vs auto: pos: numeric mismatch: 614 of 58095 elements, max rel error 1.827e+00, "
+        "LAPACK test ratio 3.674e-01 (threshold 30); worst offender index 9 (got 1.0)\n"
+    )
+    compile_error = (
+        "***** Testing Triton with toy on the S dataset, datatype float32 *****\n"
+        "triton.compiler.errors.CompilationError: at {pos}:\n    w = v\n    ^\nNameError('w is not defined')\n"
+    )
+    assert api_loop.failure_of({"outcome": "validation_failed", "error": mismatch}) == (
+        "L: `pos` 614 of 58095 elements wrong, max rel error 1.827e+00"
+    )
+    # The source position differs between attempts; the failure is the same.
+    first = api_loop.failure_of({"outcome": "error", "error": compile_error.format(pos="12:4")})
+    assert first == "S: NameError: w is not defined"
+    assert api_loop.failure_of({"outcome": "error", "error": compile_error.format(pos="80:9")}) == first
+    assert api_loop.failure_of({"outcome": "ok"}) is None
+
+    def attempt(i: int, outcome: str, error: str, code: str) -> dict[str, Any]:
+        return {"iteration": i, "outcome": outcome, "medians": {}, "code": code, "hypothesis": "h", "error": error}
+
+    done = [
+        attempt(1, "validation_failed", mismatch, "a\n"),
+        attempt(2, "error", compile_error.format(pos="3:1"), "b\n"),
+        attempt(3, "validation_failed", mismatch, "c\n"),
+        attempt(4, "validation_failed", mismatch, "b\n"),
+    ]
+    note = api_loop.repeat_note(done, None)
+    assert "It failed exactly as attempts 1 and 3 did (L: `pos` 614 of 58095" in note
+    assert "Its code is identical to attempt 2's." in note
+    # Two failures with no readable cause are never called the same.
+    vague = [attempt(1, "error", "Failed to execute", "a\n"), attempt(2, "error", "Failed to execute", "b\n")]
+    assert api_loop.repeat_note(vague, None) == ""
+    kernel = api_loop.Kernel("toy", "structured_grids", "toy", "toy_triton.py", has_ours=False)
+    base = [{"role": "system", "content": api_smoke.system_message(ROOT)}, {"role": "user", "content": "U"}]
+    user = api_loop.build_messages(base, kernel, done, 10)[1]["content"]
+    assert "It failed exactly as attempts 1 and 3 did" in user
+    assert "| 2 | error | - | - | - | S: NameError: w is not defined | h |" in user
+
+
 def test_the_knowledge_base_follows_the_rules_without_its_comments() -> None:
     system = api_loop.campaign_system(api_smoke.system_message(ROOT), "L", "L")
     assert system.endswith(api_loop.KNOWLEDGE) and "<!--" not in system and "provenance" not in api_loop.KNOWLEDGE

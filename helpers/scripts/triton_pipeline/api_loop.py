@@ -97,8 +97,8 @@ and the history of all attempts.
 {latest}
 ### History
 
-| attempt | outcome | S ms | {target} ms | {target} vs best | hypothesis |
-|---|---|---|---|---|---|
+| attempt | outcome | S ms | {target} ms | {target} vs best | what failed | hypothesis |
+|---|---|---|---|---|---|---|
 {history}
 """
 
@@ -107,6 +107,11 @@ LATEST_DIFF = "Its change against the best kernel (unified diff, best -> this at
 LATEST_SAME = "Its code is identical to the best kernel's.\n\n"
 #: Where the harness's worst offender lies, from the flat index and the output's shape in the manifest.
 OFFENDER = "The worst offender, index {index} of `{name}` (shape {shape} at preset {preset}), is element {coords}.\n\n"
+#: Campaign v4: the latest attempt failing exactly as an earlier one did, said outright. In ds-low-full and
+#: ds-low-v3b the model repeated one failure for up to seven attempts without remarking on it. Facts only, like the
+#: rest of the analysis: it names the repeat, not a remedy.
+REPEATED = "It failed exactly as {attempts} did ({what}): the changes since then did not remove this failure.\n\n"
+SAME_CODE = "Its code is identical to attempt {attempt}'s.\n\n"
 
 #: The knowledge base appended to the system message (generic Triton errors with fixes, reading a validation failure,
 #: parallel granularity by dwarf). HTML comments hold its provenance and never reach the model.
@@ -611,6 +616,72 @@ def code_diff(best: str, latest: str) -> str:
     return LATEST_DIFF.format(diff=diff) if len(diff) < len(latest) else ""
 
 
+MISMATCH = re.compile(r"(\w+): (?:numeric|integer) mismatch: (\d+) of (\d+) elements, max rel error ([\d.e+-]+)")
+NAN_PLACES = re.compile(r"(\w+): NaN position mismatch: expected (\d+) NaN, got (\d+)")
+DATASET = re.compile(r"on the (\w+) dataset")
+EXCEPTION = re.compile(r"\b(\w*(?:Error|Exception)|OutOfResources)(?::[ \t]*|\(['\"]?)([^\n]*)")
+#: A failure_of line this vague names no cause, so two of them are never called the same failure.
+VAGUE = ("error", "wrong values")
+LINE_COL = re.compile(r"\bat \d+:\d+:?")
+
+
+def failure_of(record: Mapping[str, Any]) -> str | None:
+    """What failed, in one short line that two attempts share only when they failed the same way: the preset and
+    the mismatch (output, count, max error), or the final exception without its source position. None for a pass.
+    A Triton CompilationError wraps the real exception, so the innermost other one names the failure."""
+    outcome = record.get("outcome")
+    if outcome == "ok":
+        return None
+    error = str(record.get("error") or "")
+    presets = DATASET.findall(error)
+    at = f"{presets[-1]}: " if presets else ""
+    if outcome == "validation_failed":
+        m = MISMATCH.search(error)
+        if m:
+            return f"{at}`{m[1]}` {m[2]} of {m[3]} elements wrong, max rel error {m[4]}"
+        m = NAN_PLACES.search(error)
+        return f"{at}`{m[1]}` NaN in the wrong places (expected {m[2]}, got {m[3]})" if m else f"{at}wrong values"
+    if outcome == "timeout":
+        return f"{at}timeout"
+    if outcome == "error":
+        hits = [(kind, msg) for kind, msg in EXCEPTION.findall(error) if kind != "CompilationError"]
+        if hits:
+            kind, msg = hits[-1]
+            msg = LINE_COL.sub("", msg).strip()
+            msg = (msg[:-2] if msg.endswith(("')", '")')) else msg).strip()[:120]
+            return f"{at}{kind}: {msg}" if msg else f"{at}{kind}"
+        return f"{at}error"
+    return str(outcome)
+
+
+def attempts_text(numbers: Sequence[int]) -> str:
+    """'attempt 4', 'attempts 4 and 6', 'attempts 4, 5 and 6'."""
+    if len(numbers) == 1:
+        return f"attempt {numbers[0]}"
+    return "attempts " + ", ".join(str(n) for n in numbers[:-1]) + f" and {numbers[-1]}"
+
+
+def repeat_note(done: Sequence[Mapping[str, Any]], best: Mapping[str, Any] | None) -> str:
+    """For the latest attempt: the earlier attempts it failed exactly like, and the earlier attempt (other than the
+    best, which the diff covers) whose code it repeats. Empty when it repeats nothing."""
+    latest, earlier = done[-1], done[:-1]
+    note = ""
+    what = failure_of(latest)
+    if what is not None and what.rpartition(": ")[2] not in VAGUE:
+        same = [int(r["iteration"]) for r in earlier if failure_of(r) == what]
+        if same:
+            note += REPEATED.format(attempts=attempts_text(same), what=what)
+    code = latest.get("code")
+    twins = [
+        int(r["iteration"])
+        for r in earlier
+        if code and r.get("code") == code and (best is None or r["iteration"] != best["iteration"])
+    ]
+    if twins:
+        note += SAME_CODE.format(attempt=twins[-1])
+    return note
+
+
 def fmt_ms(value: object) -> str:
     return f"{value:.3f}" if isinstance(value, (int, float)) else "-"
 
@@ -784,6 +855,7 @@ def build_messages(
             if latest.get("error"):
                 latest_text += f"What went wrong:\n\n```text\n{latest['error']}\n```\n\n"
                 latest_text += latest.get("offender") or ""
+            latest_text += repeat_note(done, best)
             if latest.get("code"):
                 diff = code_diff(best["code"], latest["code"]) if best is not None else ""
                 latest_text += diff or f"Its code:\n\n```python\n{latest['code']}```\n\n"
@@ -793,9 +865,10 @@ def build_messages(
             m = r["medians"].get(target) if r["outcome"] == "ok" else None
             ratio = f"{m / best_m:.2f}x" if m and best_m else "-"
             hyp = (r.get("hypothesis") or "").replace("|", "/")[:200]
+            failed = (failure_of(r) or "").replace("|", "/")
             history.append(
                 f"| {r['iteration']} | {r['outcome']} | {fmt_ms(r['medians'].get('S'))} | {fmt_ms(m)} | {ratio} | "
-                f"{hyp} |"
+                f"{failed} | {hyp} |"
             )
         user += "\n\n" + ANALYSIS.format(
             attempt=attempt,

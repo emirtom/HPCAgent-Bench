@@ -16,6 +16,10 @@ Part 1 provenance: the failed iterations of campaign ds-low-full (DeepSeek V4.1 
   dict argument 9/5, numpy argument 5/4, arange not a power of 2 5/4, tensor ** 4/3, cupy.linalg.solve_triangular
   4/3, CUDA out of memory 4/3, list comprehension 2/2.
 Each error and each fix was reproduced with triton.compile for sm_120 on Triton 3.8.0 (2026-12-11).
+Added for v4 (2026-12-11), from ds-low-v3b's first 50 failed iterations, reproduced the same way: tl.dot K < 8
+with float32 inputs (float64 compiles at K=4), a tl.static_range bound that is not constexpr, and a name assigned
+in only one branch. Part 2's LAPACK-ratio item: nbody in ds-low-v3b passed S and failed L with ratio 0.37 and
+max rel error 1.8, and the model called it float32 chaos, though two correct float32 orders agree there.
 Part 2 comes from the validation_failed messages of the same campaign (320 iterations).
 Part 3 is a DRAFT for the team to correct, revised on 2026-12-11 from these sources (generic strategies only):
   - The Landscape of Parallel Computing Research: A View from Berkeley. Asanovic et al., UCB/EECS-2006-183, 2006.
@@ -100,6 +104,14 @@ Triton 3.8.0. Each item: the message you would see, why, and what to write inste
   full-size temporaries per step or per iteration. Reuse one scratch buffer per call, or fuse the passes.
 - **`OutOfResources: shared memory`.** A block uses more than 99 KB of shared memory: lower the tile sizes or
   `num_stages` in the configs.
+- **`AssertionError: Input shapes should have M >= 1, N >= 1 and K >= 8`.** `tl.dot` on float32 blocks needs an inner
+  dimension K of at least 8. Pad K with masked zeros (`tl.arange(0, KP)` with `KP >= 8`, `mask=k < K`, `other=0.0`),
+  or for a tiny K multiply-add by hand: `acc += a[:, None] * b[None, :]` in a `tl.static_range(K)` loop.
+- **`AssertionError: int32[] used as tl.static_range end value is not a constexpr`.** `tl.static_range` unrolls at
+  compile time, so its bounds may use only `tl.constexpr` arguments, literals and other `static_range` loop
+  variables. A runtime argument anywhere in the bound fails: make it a `tl.constexpr` parameter, or use `range`.
+- **`NameError: w is not defined`** (inside a CompilationError, pointing at a use after an `if`). A name assigned in
+  only one branch of an `if` does not exist after it. Assign it before the `if` (`w = v`), then overwrite it inside.
 
 ## 2. Reading a validation failure
 
@@ -118,6 +130,10 @@ prints the expected value.
   reassociate a recurrence that the reference evaluates sequentially.
 - **`non-finite` or a huge max rel error (1e+20 and up)**: a division by zero, an uninitialized buffer
   (`torch.empty` read before it is written), or a value read from the wrong place that then blows up in a recurrence.
+- **A small LAPACK test ratio does not clear a kernel.** It is one number for the whole output, so a small part of
+  it can be far off (max rel error near 1 or above) while the ratio stays small. Accumulated rounding tends to spread
+  over most elements; a small set of elements far off while the rest agree points at the code path those elements
+  take (tile edges, the diagonal, near-zero denominators, the last partial block). Look there before blaming float32.
 - **`integer mismatch` in counts, histograms or flags**: a race. Use `tl.atomic_add` / `tl.atomic_max` for shared
   counters, and make sure each element is counted by exactly one program.
 
