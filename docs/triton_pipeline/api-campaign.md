@@ -125,7 +125,10 @@ To run a particular set of kernels, start a separate campaign with its own name 
 ## While it runs
 
 - **Watch:** each event is one line on the terminal and in `campaign.log` in the campaign folder. Per kernel,
-  `log.md` shows every iteration. `api_campaign.py status --campaign <campaign>` lists your kernels.
+  `log.md` shows every iteration. `api_campaign.py status --campaign <campaign>` lists your kernels. For the whole
+  campaign, everyone's kernels included, run `campaign_watch.py --campaign <campaign> --baseline <older campaign>`
+  (same `uv run` prefix) and open http://127.0.0.1:8765: a page that reloads every minute, with each kernel's
+  attempts, best time, report and comparison to our file beside the baseline's. It only reads the database.
 - **Pause:** `touch STOP` in the campaign folder, or press Ctrl-C once. It stops after the current iterations and
   loses nothing. Ctrl-C twice quits at once and loses at most the steps in flight.
 - **Resume:** run the same command again. It continues your unfinished kernels first, at their next iteration, and

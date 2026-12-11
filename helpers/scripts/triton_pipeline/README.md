@@ -290,6 +290,7 @@ uv run --no-project --python 3.12 $T/api_campaign.py select --campaign c1 [--lim
 uv run --no-project --python 3.12 $T/api_campaign.py run --campaign c1 --model <id> --temperature 0.7 --reasoning-effort low
 uv run --no-project --python 3.12 $T/api_campaign.py status --campaign c1
 uv run --no-project --python 3.12 $T/api_campaign.py summarize --campaign c1
+uv run --no-project --python 3.12 $T/campaign_watch.py --campaign c1 --baseline c0   # live page on 127.0.0.1:8765
 ```
 
 A full campaign is about 650 GPU jobs and, at 15 to 20 minutes per iteration, about three days with three workers:
