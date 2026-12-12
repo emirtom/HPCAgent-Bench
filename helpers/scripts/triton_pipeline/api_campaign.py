@@ -262,6 +262,8 @@ def prompt_hash() -> str:
             api_loop.KNOWLEDGE,
             api_loop.REPEATED,
             api_loop.SAME_CODE,
+            api_loop.PROFILE_COMPARE,
+            *api_loop.PROFILE_ROWS,
         )
         + tuple(h + t for h, t in api_loop.AUTHORING_EDITS)
         + (api_loop.TASK_PRECISION,)

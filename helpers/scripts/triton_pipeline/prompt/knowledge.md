@@ -16,6 +16,8 @@ Part 1 provenance: the failed iterations of campaign ds-low-full (DeepSeek V4.1 
   dict argument 9/5, numpy argument 5/4, arange not a power of 2 5/4, tensor ** 4/3, cupy.linalg.solve_triangular
   4/3, CUDA out of memory 4/3, list comprehension 2/2.
 Each error and each fix was reproduced with triton.compile for sm_120 on Triton 3.8.0 (2026-12-11).
+Added for v5 (2026-12-12), from ds-low-v4 (conv_3d attempt 1) and ds-low-v3b (cp2k_grid_integrate attempt 2),
+reproduced the same way: a tuple built in a tl.static_range loop indexed past its length.
 Added for v4 (2026-12-11), from ds-low-v3b's first 50 failed iterations, reproduced the same way: tl.dot K < 8
 with float32 inputs (float64 compiles at K=4), a tl.static_range bound that is not constexpr, and a name assigned
 in only one branch. Part 2's LAPACK-ratio item: nbody in ds-low-v3b passed S and failed L with ratio 0.37 and
@@ -110,6 +112,10 @@ Triton 3.8.0. Each item: the message you would see, why, and what to write inste
 - **`AssertionError: int32[] used as tl.static_range end value is not a constexpr`.** `tl.static_range` unrolls at
   compile time, so its bounds may use only `tl.constexpr` arguments, literals and other `static_range` loop
   variables. A runtime argument anywhere in the bound fails: make it a `tl.constexpr` parameter, or use `range`.
+- **`list index out of range`** (inside a CompilationError, the caret under a subscript `xs[i]`). A tuple built in
+  a `tl.static_range` loop was indexed past its length: the compiler unrolls the loop, so an index beyond the last
+  element fails here instead of reading garbage. Compare each subscript's largest value with the tuple's size (a loop
+  over `W * W * W` indices into a tuple of `W * W` values, an offset formula that runs past the end).
 - **`NameError: w is not defined`** (inside a CompilationError, pointing at a use after an `if`). A name assigned in
   only one branch of an `if` does not exist after it. Assign it before the `if` (`w = v`), then overwrite it inside.
 

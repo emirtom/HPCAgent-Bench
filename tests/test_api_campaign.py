@@ -708,6 +708,66 @@ def test_a_repeated_failure_is_named() -> None:
     assert "| 2 | error | - | - | - | S: NameError: w is not defined | h |" in user
 
 
+def test_a_slower_attempt_is_profiled_beside_the_best() -> None:
+    def digest(kernel: str, achieved: float, regs: int) -> str:
+        return (
+            f'==PROF== Profiling "{kernel}": 0%....100%\n'
+            f"== {kernel}  grid (64, 1, 1) block (128, 1, 1)  (ncu ID 0)\n"
+            "  SOL: duration 1.50 ms, SM 2.74 Ghz; compute 20.00 %, memory 40.00 %\n"
+            f"  Occupancy: theoretical 50.00 %, achieved {achieved} %; limited by Registers (2 blocks/SM); {regs} "
+            "register/thread\n"
+            "  Stalls (cycles per issued instruction): long_scoreboard 9.10 (61%), wait 1.00 (7%)\n"
+        )
+
+    def attempt(i: int, ms: float, regs: int, achieved: float) -> dict[str, Any]:
+        return {
+            "iteration": i,
+            "outcome": "ok",
+            "medians": {"S": 0.1, "L": ms},
+            "code": f"v{i}\n",
+            "hypothesis": "h",
+            "roofline_cells": {
+                "bound": "DRAM",
+                "% of roof": "60%",
+                "DRAM MB": "100.0",
+                "L2 MB": "300.0",
+                "compute": "10%",
+                "L2": "30%",
+                "DRAM": "60%",
+            },
+            "ncu": {
+                "kernel_time_ms": ms - 0.2,
+                "launch_count": 1,
+                "launches": [{"name": "_k", "time_ms": ms - 0.2, "regs": float(regs)}],
+            },
+            "digest": digest("_k", achieved, regs),
+        }
+
+    best, slower = attempt(1, 2.0, 64, 48.1), attempt(2, 2.5, 128, 23.9)
+    table = api_loop.profile_compare(best, slower, "L")
+    assert "| registers per thread | 64 | 128 |" in table
+    assert "| achieved occupancy | 48 % | 24 % |" in table
+    assert "| top stall | long_scoreboard (61 % of stall cycles) | long_scoreboard (61 % of stall cycles) |" in table
+    kernel = api_loop.Kernel("toy", "structured_grids", "toy", "toy_triton.py", has_ours=False)
+    base = [{"role": "system", "content": api_smoke.system_message(ROOT)}, {"role": "user", "content": "U"}]
+    assert table in api_loop.build_messages(base, kernel, [best, slower], 10)[1]["content"]
+    # No table for a failed latest attempt, nor without profiles.
+    failed = {**slower, "outcome": "validation_failed", "error": "x"}
+    assert "Its profile beside" not in api_loop.build_messages(base, kernel, [best, failed], 10)[1]["content"]
+    assert api_loop.profile_compare(best, {**slower, "ncu": None}, "L") == ""
+
+
+def test_the_digest_puts_the_heaviest_kernel_first() -> None:
+    text = (
+        'ncu: settings\n==PROF== Profiling "a": 0%....100%\n==WARNING== clocks\n'
+        "== _light  grid (1, 1, 1)\n  SOL: duration 12.00 us, SM 2 Ghz\n"
+        "== _heavy  grid (9, 1, 1)\n  SOL: duration 1.20 ms, SM 2 Ghz\n"
+    )
+    out = api_loop.compact_digest(text)
+    assert out.splitlines()[0] == "ncu: settings" and "==PROF==" not in out and "==WARNING==" not in out
+    assert out.index("== _heavy") < out.index("== _light")
+
+
 def test_the_knowledge_base_follows_the_rules_without_its_comments() -> None:
     system = api_loop.campaign_system(api_smoke.system_message(ROOT), "L", "L")
     assert system.endswith(api_loop.KNOWLEDGE) and "<!--" not in system and "provenance" not in api_loop.KNOWLEDGE

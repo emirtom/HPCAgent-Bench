@@ -112,6 +112,28 @@ OFFENDER = "The worst offender, index {index} of `{name}` (shape {shape} at pres
 #: rest of the analysis: it names the repeat, not a remedy.
 REPEATED = "It failed exactly as {attempts} did ({what}): the changes since then did not remove this failure.\n\n"
 SAME_CODE = "Its code is identical to attempt {attempt}'s.\n\n"
+#: Campaign v5: a latest attempt that validated but was slower, profiled beside the best (its full digest is shown
+#: above), so the model sees what its change did to the hardware and not only that it was slower. A compact table of
+#: the numbers every passing attempt records (roofline cells, the ncu summary, the digest's occupancy and stalls),
+#: not a second full digest.
+PROFILE_COMPARE = (
+    "Its profile beside the best's, both at {target} (Nsight Compute; the heaviest kernel is the launch with the most "
+    "GPU time):\n\n{table}\n\n"
+)
+PROFILE_ROWS = (
+    "time at {target} (harness median)",
+    "GPU time of all launches",
+    "kernel launches",
+    "bound, % of roof",
+    "DRAM traffic",
+    "L2 traffic",
+    "compute / L2 / DRAM utilization",
+    "heaviest kernel",
+    "registers per thread",
+    "achieved occupancy",
+    "occupancy limited by",
+    "top stall",
+)
 
 #: The knowledge base appended to the system message (generic Triton errors with fixes, reading a validation failure,
 #: parallel granularity by dwarf). HTML comments hold its provenance and never reach the model.
@@ -279,8 +301,29 @@ def digest_of(output: str) -> str:
                 if rest.startswith(("RESULT ", "== step")):
                     break
                 body.append(rest)
-            return "\n".join(body).strip()[:DIGEST_CHARS]
+            return compact_digest("\n".join(body).strip())[:DIGEST_CHARS]
     return ""
+
+
+SECTION_DURATION = re.compile(r"duration ([\d.]+) (ms|us|ns)")
+TO_MS = {"ms": 1.0, "us": 1e-3, "ns": 1e-6}
+
+
+def compact_digest(text: str) -> str:
+    """Campaign v5: the digest without ncu's progress and warning lines, and its kernel sections ordered by GPU time,
+    heaviest first, so the cut at DIGEST_CHARS drops the lightest kernels. Before v5 the cut fell in launch order and
+    dropped the heaviest kernel's section for 19 of 164 passing attempts with a digest (ds-low-full, ds-low-v4)."""
+    lines = [line for line in text.splitlines() if not line.startswith(("==PROF==", "==WARNING=="))]
+    starts = [i for i, line in enumerate(lines) if line.startswith("== ")]
+    if not starts:
+        return "\n".join(lines)
+    head, sections = lines[: starts[0]], []
+    for n, i in enumerate(starts):
+        body = lines[i : starts[n + 1] if n + 1 < len(starts) else len(lines)]
+        m = SECTION_DURATION.search("\n".join(body))
+        sections.append((float(m[1]) * TO_MS[m[2]] if m else 0.0, n, body))
+    sections.sort(key=lambda t: (-t[0], t[1]))
+    return "\n".join(head + [line for _, _, body in sections for line in body])
 
 
 #: The harness's words when no compiled reference answered, so nothing judged the kernel.
@@ -682,6 +725,73 @@ def repeat_note(done: Sequence[Mapping[str, Any]], best: Mapping[str, Any] | Non
     return note
 
 
+DIGEST_KERNEL = re.compile(r"^== (\S+)", re.M)
+OCCUPANCY = re.compile(r"achieved ([\d.]+) %(?:; limited by ([^(;\n]+))?")
+STALL = re.compile(r"Stalls[^:]*: (\w+) ([\d.]+) \((\d+)%\)")
+
+
+def digest_kernel(digest: str, name: str) -> dict[str, str]:
+    """The digest section of the kernel ``name`` (ncu's launch name; the digest heads each section with a short one):
+    its achieved occupancy, what limits it, and its top stall. Empty when the digest has no such section."""
+    heads = list(DIGEST_KERNEL.finditer(digest))
+    for i, head in enumerate(heads):
+        short = head[1]
+        if short == name or short in name:
+            end = heads[i + 1].start() if i + 1 < len(heads) else len(digest)
+            text = digest[head.start() : end]
+            facts: dict[str, str] = {}
+            if m := OCCUPANCY.search(text):
+                facts["occupancy"] = f"{float(m[1]):.0f} %"
+                if m[2]:
+                    facts["limit"] = m[2].strip()
+            if m := STALL.search(text):
+                facts["stall"] = f"{m[1]} ({m[3]} % of stall cycles)"
+            return facts
+    return {}
+
+
+def profile_facts(record: Mapping[str, Any], target: str) -> list[str] | None:
+    """One value per PROFILE_ROWS for a passing attempt; None without a roofline or ncu summary."""
+    cells, ncu = record.get("roofline_cells") or {}, record.get("ncu") or {}
+    if not cells or not ncu:
+        return None
+    launches = [launch for launch in ncu.get("launches") or [] if launch.get("time_ms") is not None]
+    top = max(launches, key=lambda launch: float(launch["time_ms"])) if launches else {}
+    name = str(top.get("name") or "")
+    extra = digest_kernel(str(record.get("digest") or ""), name) if name else {}
+    regs = top.get("regs")
+    return [
+        f"{fmt_ms(record['medians'].get(target))} ms",
+        f"{fmt_ms(ncu.get('kernel_time_ms'))} ms",
+        str(ncu.get("launch_count") or len(launches) or "-"),
+        f"{cells.get('bound', '-')}, {cells.get('% of roof', '-')}",
+        f"{cells.get('DRAM MB', '-')} MB",
+        f"{cells.get('L2 MB', '-')} MB",
+        f"{cells.get('compute', '-')} / {cells.get('L2', '-')} / {cells.get('DRAM', '-')}",
+        f"`{name[:48]}` ({fmt_ms(top.get('time_ms'))} ms)" if name else "-",
+        f"{float(regs):.0f}" if regs is not None else "-",
+        extra.get("occupancy", "-"),
+        extra.get("limit", "-"),
+        extra.get("stall", "-"),
+    ]
+
+
+def profile_compare(best: Mapping[str, Any], latest: Mapping[str, Any], target: str) -> str:
+    """The latest (validated, slower) attempt's profile beside the best's, as a table; empty without both."""
+    a, b = profile_facts(best, target), profile_facts(latest, target)
+    if a is None or b is None:
+        return ""
+    lines = [
+        f"| | best (attempt {best['iteration']}) | latest (attempt {latest['iteration']}) |",
+        "|---|---|---|",
+    ]
+    lines += [
+        f"| {label.format(target=target)} | {x.replace('|', '/')} | {y.replace('|', '/')} |"
+        for label, x, y in zip(PROFILE_ROWS, a, b, strict=True)
+    ]
+    return PROFILE_COMPARE.format(target=target, table="\n".join(lines))
+
+
 def fmt_ms(value: object) -> str:
     return f"{value:.3f}" if isinstance(value, (int, float)) else "-"
 
@@ -852,6 +962,8 @@ def build_messages(
             )
             if latest["outcome"] == "ok":
                 latest_text += f"It validated but was slower: {target} {fmt_ms(latest['medians'].get(target))} ms.\n\n"
+                if best is not None:
+                    latest_text += profile_compare(best, latest, target)
             if latest.get("error"):
                 latest_text += f"What went wrong:\n\n```text\n{latest['error']}\n```\n\n"
                 latest_text += latest.get("offender") or ""
