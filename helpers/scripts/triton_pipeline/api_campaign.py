@@ -82,6 +82,7 @@ SETTINGS = (
     "target",
     "report",
     "version",
+    "independent",
 )
 SUMMARY_COLUMNS = (
     "dwarf",
@@ -295,6 +296,7 @@ def settings_rest(args: argparse.Namespace) -> dict[str, Any]:
         "target": args.target,
         "report": args.report,
         "version": args.version,
+        "independent": args.independent,
     }
 
 
@@ -377,6 +379,7 @@ SETTING_FLAGS = (
     "target",
     "report",
     "version",
+    "independent",
 )
 
 
@@ -462,6 +465,7 @@ def cmd_run(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path, f
         steps=tuple(wanted["steps"]),
         target=wanted.get("target", api_loop.TARGET),
         report=wanted.get("report", api_loop.REPORT),
+        independent=bool(wanted.get("independent")),
         retry_wait_s=args.retry_wait,
         runner=campaign_db.runner_label(),
         tools_sha=head.stdout.strip(),
@@ -939,6 +943,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--version",
         help="the campaign's version tag, recorded in campaign.json and every database row (default: the "
         f"campaign's, else {VERSION})",
+    )
+    p.add_argument(
+        "--independent",
+        action="store_const",
+        const=True,  # unset stays None: the campaign's recorded value, and campaigns from before the flag still resume
+        help="every attempt gets attempt 1's prompt and no feedback, so a kernel's result is the best of --iterations "
+        "independent samples (default: the campaign's, else attempts see the earlier ones)",
     )
     p.add_argument(
         "--max-kernels",

@@ -163,6 +163,8 @@ class Config:
     steps: tuple[str, ...] = STEPS
     target: str = TARGET
     report: str = REPORT
+    #: The independent arm: every attempt gets attempt 1's prompt and sees no earlier attempt (best of N samples).
+    independent: bool = False
     infra_retries: int = 3
     retry_wait_s: float = 60.0
     tree: pathlib.Path | None = None  # an export of ``base`` for the prompt's files; api_campaign.py makes it
@@ -1088,7 +1090,8 @@ class Runner:
     def iteration(self, i: int, base: list[dict[str, str]], done: list[dict[str, Any]]) -> dict[str, Any]:
         it = self.dir / f"iter{i}"
         it.mkdir(parents=True, exist_ok=True)
-        messages = build_messages(base, self.kernel, done, self.cfg.iterations, self.cfg.target, self.cfg.report)
+        shown = [] if self.cfg.independent else done
+        messages = build_messages(base, self.kernel, shown, self.cfg.iterations, self.cfg.target, self.cfg.report)
         record: dict[str, Any] = {"iteration": i, "kernel": self.kernel.name, "started": now(), "calls": []}
         record.update({k: v for k, v in (("runner", self.cfg.runner), ("tools_sha", self.cfg.tools_sha)) if v})
         wall = time.monotonic()
@@ -1314,7 +1317,10 @@ def write_log(
         "",
         f"Model `{cfg.get('model')}`, effort `{cfg.get('reasoning_effort')}`, max tokens {cfg.get('max_tokens')}, "
         f"temperature {cfg.get('temperature')}. Base `{str(cfg.get('base'))[:12]}`. Iterations timed at {t}, reported "
-        f"at {cfg.get('report', REPORT)}.",
+        f"at {cfg.get('report', REPORT)}."
+        + (
+            " Attempts are independent: each got attempt 1's prompt and saw no other." if cfg.get("independent") else ""
+        ),
         "",
         "## Iterations",
         "",

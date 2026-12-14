@@ -390,6 +390,20 @@ def test_five_iterations_keep_the_best_and_feed_every_analysis_forward(
     assert "- **Report (api-c1):** ok, L 1.100 ms" in log and "occupancy limited by registers" in log
 
 
+def test_independent_attempts_all_get_the_first_prompt_and_the_best_is_kept(
+    repo: pathlib.Path, tools: pathlib.Path, state: pathlib.Path, llm: Server, tmp_path: pathlib.Path
+) -> None:
+    plan(state, toy=["ok 2.0", "val", "ok 1.0", "ok 1.5", "ok 1.1"])
+    summary = run(config(repo, tools, tmp_path, iterations=4, independent=True))
+    assert summary["outcomes"] == ["ok", "validation_failed", "ok", "ok"]
+    assert (summary["best_iteration"], summary["best_ms"], summary["report"]["ms"]) == (3, 1.0, 1.1)
+    assert len(llm.requests) == 4
+    assert all(r["messages"] == llm.requests[0]["messages"] for r in llm.requests)
+    assert "Your earlier attempts" not in llm.user(3)
+    assert len({r["seed"] for r in llm.requests}) == 4
+    assert "Attempts are independent" in (tmp_path / "res/toy/log.md").read_text()
+
+
 def test_a_static_failure_gets_one_free_retry(
     repo: pathlib.Path, tools: pathlib.Path, state: pathlib.Path, llm: Server, tmp_path: pathlib.Path
 ) -> None:
@@ -1211,6 +1225,30 @@ def test_one_kernel_at_a_time_with_a_version_tag(
     assert campaign(repo, tools, tmp_path, "run", "--db", "--version", "v2") == 2  # a campaign keeps its version
     assert campaign(repo, tools, tmp_path, "run", "--db") == 0  # the rest, as v1
     assert json.loads((folder / "campaign.json").read_text())["version"] == "v1"
+
+
+def test_a_campaign_keeps_its_independent_mode_and_older_records_resume(
+    repo: pathlib.Path,
+    tools: pathlib.Path,
+    state: pathlib.Path,
+    llm: Server,
+    tmp_path: pathlib.Path,
+    shared: dict[str, Any],
+) -> None:
+    assert campaign(repo, tools, tmp_path, "select") == 0
+    one = ["run", "--db", "--max-kernels", "1"]
+    assert campaign(repo, tools, tmp_path, *one, "--independent", "--iterations", "2", "--model", "m/x") == 3
+    assert shared["campaigns"]["c1"]["independent"] is True
+    assert campaign(repo, tools, tmp_path, *one) == 3  # resumed without the flag: still independent
+    assert len(llm.requests) == 4 and not any("Your earlier attempts" in llm.user(i) for i in range(4))
+    # A record from before the flag has no such key: it resumes as a sequential campaign and refuses the flag.
+    record = tmp_path / "results" / "api-campaign" / "c1" / "campaign.json"
+    for known in (shared["campaigns"]["c1"], old := json.loads(record.read_text())):
+        del known["independent"]
+    record.write_text(json.dumps(old))
+    assert campaign(repo, tools, tmp_path, *one, "--independent") == 2
+    assert campaign(repo, tools, tmp_path, *one) == 3
+    assert "Your earlier attempts" not in llm.user(4) and "Your earlier attempts" in llm.user(5)
 
 
 def test_finishing_completes_the_kernels_in_hand_and_takes_no_new_one(

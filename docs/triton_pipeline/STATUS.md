@@ -72,7 +72,8 @@ Since 2026-12-03 ([decisions/2026-12-03-experiment-best-of-10-vs-pipeline.md](de
   [decisions/2026-12-11-api-campaign-v3b-precision.md](decisions/2026-12-11-api-campaign-v3b-precision.md),
   [decisions/2026-12-11-api-campaign-v4-prompt.md](decisions/2026-12-11-api-campaign-v4-prompt.md)). `ds-low-v3` was
   abandoned after one iteration, `ds-low-v3b` after 6 of its 24 kernels started. Then side A of the main experiment
-  with v4's attempt-1 prompt.
+  with v4's attempt-1 prompt: campaign `ds-low-v4-parallel`, five kernels, running since 2026-12-14
+  ([decisions/2026-12-14-independent-attempts.md](decisions/2026-12-14-independent-attempts.md)).
 - **New kernel batches** (`/triton-batch`): nobody is assigned for now; the 158 open kernels wait.
 
 ## Open questions in the experiment

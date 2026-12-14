@@ -262,5 +262,12 @@ The first `run --db` records the settings, the version tag and the kernel list i
 campaign, kernel and iteration rows, so results of different pipeline versions stay apart in one database
 (`WHERE version = 'v1'`). A campaign keeps its version, as it keeps its other settings. When the prompt, the tools
 or the settings change, start a new campaign with the next tag (`--version v2`). Everyone else joins with the
-command above. To give someone access, share the connection string privately (never in the repository or a chat
+command above.
+
+**Independent attempts.** `--independent` gives every attempt attempt 1's prompt and no feedback, so a kernel's result
+is the best of `--iterations` samples
+([decisions/2026-12-14-independent-attempts.md](decisions/2026-12-14-independent-attempts.md)). It is recorded like the
+other settings. Join such a campaign only from tools that have the flag: older ones ignore it.
+
+To give someone access, share the connection string privately (never in the repository or a chat
 log), or add them to the Neon project `hpcagent-api-campaign` and let them copy it from the console.
