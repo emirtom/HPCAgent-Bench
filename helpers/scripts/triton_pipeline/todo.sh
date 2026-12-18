@@ -36,12 +36,14 @@ pool() {
 }
 # Kernels without a Triton file, or with one when called as `list done`.
 list() {
-  # A kernel is a folder holding <kernel>.yaml (its manifest); dwarf folders hold none.
+  # A kernel is a manifest <kernel>.yaml in a kernel folder (dwarf folders hold none). The name comes from the
+  # manifest, not the folder: boris_push/ holds warpx_boris_push.yaml, and a variant such as gemm_long_k.yaml shares
+  # its folder (and module, hence Triton file) with the base kernel
+  # (docs/triton_pipeline/known-issues/kernels-named-unlike-folder.md).
   find "$SC" -mindepth 3 -maxdepth 3 -name "*.yaml" | while read -r manifest; do
     dir=$(dirname "$manifest")
-    [ "$(basename "$manifest" .yaml)" = "$(basename "$dir")" ] || continue
     if compgen -G "$dir/*_triton.py" >/dev/null; then [ "${1:-}" = done ] || continue; else [ "${1:-}" != done ] || continue; fi
-    echo "$(basename "$(dirname "$dir")") $(basename "$dir")"
+    echo "$(basename "$(dirname "$dir")") $(basename "$manifest" .yaml)"
   done | sort
 }
 case "${1:-}" in

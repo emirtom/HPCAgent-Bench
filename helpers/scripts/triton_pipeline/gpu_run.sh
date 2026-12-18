@@ -49,9 +49,11 @@ export HPCAGENT_BENCH_JUDGE_CPU_SLOTS_PER_NODE=1
 export PATH=$PIPELINE_ROOT/bin:$PATH UV_CACHE_DIR=$PIPELINE_ROOT/.cache/uv
 cd "$CHECKOUT" || { echo "REVISION CHECK FAILED: no checkout $CHECKOUT"; exit 2; }
 
-# By the kernel's folder, not its name: a renamed kernel keeps its old module_name (ls3df_fragment_patch_density
-# holds fragment_patch_density_triton.py).
-KDIR=$(find hpcagent_bench/benchmarks -type d -name "$KERNEL" | head -1)
+# By the kernel's manifest, not its name: a renamed kernel keeps its old module_name (ls3df_fragment_patch_density
+# holds fragment_patch_density_triton.py), and the folder can be named otherwise (boris_push/warpx_boris_push.yaml)
+# or shared by a variant (gemm/gemm_long_k.yaml).
+KDIR=$(dirname "$(find hpcagent_bench/benchmarks -mindepth 4 -maxdepth 4 -name "$KERNEL.yaml" | head -1)")
+[ "$KDIR" = . ] && KDIR=
 KFILE=$( [ -n "$KDIR" ] && find "$KDIR" -maxdepth 1 -name "*_triton.py" | head -1)
 HEAD_SHA=$(git rev-parse HEAD)
 STATUS=$(git status --porcelain)

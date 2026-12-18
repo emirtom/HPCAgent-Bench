@@ -574,6 +574,18 @@ def test_the_pilot_is_never_its_own_example() -> None:
     assert api_smoke.pilot_for("laplacian_stencil_3d") == api_smoke.PILOT_FALLBACK
 
 
+def test_kernels_named_unlike_their_folder_are_found_and_listed() -> None:
+    repo = pathlib.Path(__file__).resolve().parents[1]
+    assert api_smoke.kernel_dir(repo, "warpx_boris_push").name == "boris_push"
+    assert api_smoke.kernel_dir(repo, "icon_velocity_tendencies_multiblock").name == "icon_velocity_tendencies"
+    assert api_smoke.kernel_dir(repo, "gemm_long_k").name == "gemm"
+    todo = repo / "helpers/scripts/triton_pipeline/todo.sh"
+    listed = {line.split()[1] for flag in ("--all", "--done")
+              for line in subprocess.run([todo, flag], capture_output=True, text=True, check=True).stdout.splitlines()}
+    manifests = {p.stem for p in (repo / api_smoke.SC).glob("*/*/*.yaml")}
+    assert listed == manifests
+
+
 def test_hypothesis_and_classification() -> None:
     assert api_loop.hypothesis_of("## Hypothesis\nUse  tl.dot.\n\n```python\nx\n```") == "Use tl.dot."
     assert api_loop.hypothesis_of("Plain words first.\n```python\nx\n```") == "Plain words first."

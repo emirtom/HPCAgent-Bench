@@ -137,7 +137,8 @@ def rules(agent_md: str) -> str:
 
 
 def kernel_dir(repo: pathlib.Path, kernel: str) -> pathlib.Path:
-    hits = [p for p in (repo / SC).glob(f"*/{kernel}") if (p / f"{kernel}.yaml").is_file()]
+    # By the manifest, not the folder name: boris_push/ holds warpx_boris_push.yaml, gemm/ holds gemm_long_k.yaml.
+    hits = [p.parent for p in (repo / SC).glob(f"*/*/{kernel}.yaml")]
     if len(hits) != 1:
         raise SmokeError(f"kernel {kernel}: expected one folder under {SC}, found {len(hits)}")
     return hits[0]
