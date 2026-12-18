@@ -18,9 +18,8 @@ Run LOCALLY from the main checkout (it needs site.env and an API key, as api_smo
     uv run --no-project --python 3.12 $T/api_campaign.py check --campaign c1      # can this machine run it?
 
 The campaign folder is ``$PIPELINE_RESULTS/api-campaign/<campaign>`` (``--results`` to change). ``select`` takes
-every kernel without our Triton file and every kernel with one (regenerated from scratch for comparison), drops those
-whose NumPy reference does BLAS work (the student cluster has no OpenBLAS) and those with sparse inputs (probe.py and
-ncu cannot profile them), and orders the rest dwarf by dwarf in turn. ``run`` records its settings in campaign.json
+every kernel without our Triton file and every kernel with one (regenerated from scratch for comparison), BLAS and
+sparse ones included, and orders them dwarf by dwarf in turn. ``run`` records its settings in campaign.json
 on the first call and refuses different ones later, so a campaign is one model and one setting; rerunning it resumes:
 finished kernels are skipped, a partial kernel continues at its next iteration, and kernels that stopped on an
 infrastructure error are tried again. Worker ``k`` measures in its own cluster checkout ``<campaign>-w<k>``, so
@@ -49,7 +48,6 @@ import json
 import os
 import pathlib
 import queue
-import re
 import signal
 import subprocess
 import sys
@@ -65,10 +63,6 @@ import llm_api
 
 HERE = pathlib.Path(__file__).resolve().parent
 
-#: NumPy references that do linear algebra through BLAS, as /triton-batch reads them.
-BLAS = re.compile(r"^(?!\s*@).*(\s@\s|@=|\bnp\.dot\b|\bmatmul\b|\blinalg\b|\beinsum\b)", re.M)
-#: Manifests with sparse inputs declare their formats in a top-level ``layouts:`` section (docs/sparse_abi.md).
-SPARSE = re.compile(r"^layouts:", re.M)
 SETTINGS = (
     "base",
     "model",
@@ -159,14 +153,21 @@ INFRA_PAUSE = 3
 
 
 def preflight(tools: pathlib.Path) -> str | None:
-    """None when the cluster has this branch's tools (deploy_tools.sh), else what is missing."""
+    """None when the cluster has this branch's tools (deploy_tools.sh) and the libraries the C references link
+    (build_libs.sh), else what is missing."""
     env = api_loop.site_env(tools)
     t = env["PIPELINE_TOOLS"]
-    check = (
+    pc = f"{env.get('PIPELINE_ROOT', '')}/opt"  # site.sh always sets it; the tests' fake does not
+    tools_ok = (
         f"grep -q PIPELINE_STOP_ON_FAIL {t}/gpu_run.sh && grep -q 'report:\\*)' {t}/gpu_run.sh && "
         f"grep -q 'CANON ' {t}/gpu_run.sh && grep -q '^gpu_state()' {t}/gpu_run.sh && "
-        f"grep -q -- '--sha' {t}/roofline.py && echo PREFLIGHT OK"
+        f"grep -q 'opt/\\*/lib' {t}/gpu_run.sh && grep -q -- '--sha' {t}/roofline.py"
     )
+    libs_ok = (
+        f"test -f {pc}/openblas/lib/pkgconfig/openblas.pc && test -f {pc}/fftw/lib/pkgconfig/fftw3.pc && "
+        f"test -f {pc}/fftw/lib/pkgconfig/fftw3f.pc"
+    )
+    check = f"if {tools_ok}; then if {libs_ok}; then echo PREFLIGHT OK; else echo PREFLIGHT NO LIBS; fi; fi"
     proc = subprocess.run(
         ["ssh", "-o", "BatchMode=yes", env["PIPELINE_SSH"], check], capture_output=True, text=True, check=False
     )
@@ -174,6 +175,8 @@ def preflight(tools: pathlib.Path) -> str | None:
         return None
     if proc.returncode == 255:
         return f"ssh {env['PIPELINE_SSH']} failed: {proc.stderr.strip()[-200:]}"
+    if "PREFLIGHT NO LIBS" in proc.stdout:
+        return f"{pc} has no OpenBLAS or FFTW, which BLAS and FFT kernels need: run build_libs.sh once (about 25 min)"
     return f"{t} has older gpu_run.sh or roofline.py: run deploy_tools.sh from this branch"
 
 
@@ -194,16 +197,6 @@ def todo(repo: pathlib.Path, tools: pathlib.Path, *flags: str) -> list[tuple[str
     return [(f[0], f[1]) for f in (line.split() for line in out.stdout.splitlines()) if len(f) >= 2]
 
 
-def skip_reason(repo: pathlib.Path, kernel: str) -> str | None:
-    """Why the student cluster cannot run this kernel through the pipeline today, or None."""
-    kdir = api_smoke.kernel_dir(repo, kernel)
-    if SPARSE.search((kdir / f"{kernel}.yaml").read_text()):
-        return "sparse inputs"
-    if any(BLAS.search(p.read_text()) for p in kdir.glob("*_numpy.py")):
-        return "BLAS in the NumPy reference"
-    return None
-
-
 def interleave(kernels: list[tuple[str, str, str]]) -> list[tuple[str, str, str]]:
     """Take one kernel from each dwarf in turn, so a campaign stopped early still covers every dwarf."""
     by_dwarf: dict[str, list[tuple[str, str, str]]] = {}
@@ -218,15 +211,13 @@ def interleave(kernels: list[tuple[str, str, str]]) -> list[tuple[str, str, str]
 
 
 def cmd_select(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path, folder: pathlib.Path) -> int:
-    kept: list[tuple[str, str, str]] = []
-    skipped: list[str] = []
-    for flags, label in ((("--all",), "open"), (("--done",), "ours")):
-        for dwarf, kernel in todo(repo, tools, *flags):
-            reason = None if label == "ours" else skip_reason(repo, kernel)
-            if reason:
-                skipped.append(f"{dwarf} {kernel}  # {reason}")
-            else:
-                kept.append((dwarf, kernel, label))
+    # Every kernel, BLAS and sparse ones included: OpenBLAS and FFTW are built on scratch and probe.py passes sparse
+    # inputs (known-issues/no-openblas-student-cluster.md).
+    kept = [
+        (dwarf, kernel, label)
+        for flags, label in ((("--all",), "open"), (("--done",), "ours"))
+        for dwarf, kernel in todo(repo, tools, *flags)
+    ]
     ordered = interleave(kept)
     if args.limit:
         ordered = ordered[: args.limit]
@@ -237,9 +228,8 @@ def cmd_select(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path
         return 2
     lines = [f"{dwarf} {kernel} {label}" for dwarf, kernel, label in ordered]
     path.write_text("\n".join(lines) + "\n")
-    (folder / "skipped.txt").write_text("\n".join(skipped) + "\n")
     ours = sum(1 for _, _, label in ordered if label == "ours")
-    print(f"{len(ordered)} kernels ({ours} with our hand-guided file), {len(skipped)} skipped -> {path}")
+    print(f"{len(ordered)} kernels ({ours} with our hand-guided file), -> {path}")
     return 0
 
 

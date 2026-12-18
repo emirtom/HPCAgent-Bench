@@ -17,7 +17,8 @@ project's state, decisions, known issues, batch reports and team workflow are in
 2. `cp site.env.example site.env` in this folder and set `PIPELINE_ROOT` to your scratch folder on the cluster
    (`/scratch/users/<cluster user>`). `site.env` is git-ignored; `site.sh` documents every value.
 3. `deploy_tools.sh`: creates the folders under `PIPELINE_ROOT`, installs uv there and copies the cluster-side
-   tools. Rerun it after changing any tool marked "cluster" below.
+   tools. Rerun it after changing any tool marked "cluster" below. Then `build_libs.sh` once: OpenBLAS and FFTW into
+   `$PIPELINE_ROOT/opt` (the cluster has neither; BLAS and FFT kernels need them).
 4. Check: `sync.sh . smoke` then `gpu.sh smoke $(git rev-parse HEAD) jacobi_1d S` prints `REVISION CHECK OK` and a
    `validation: SUCCESS` line.
 
@@ -104,6 +105,7 @@ through `gpu.sh` from a copy in `$PIPELINE_ROOT/pipeline/tools/`. After changing
 |---|---|---|
 | `site.sh`, `site.env` | local | your settings (cluster folder, ssh alias, account, results folder), sourced by the local scripts |
 | `deploy_tools.sh` | local | sets up `PIPELINE_ROOT` on the cluster and copies the cluster tools there |
+| `build_libs.sh` | local | builds OpenBLAS and FFTW into `$PIPELINE_ROOT/opt` in one GPU job, once per person |
 | `todo.sh [--count]` | local | lists the scientific kernels that have no `*_triton.py` yet, or counts them per dwarf |
 | `sync.sh <worktree> <batch> [sha]` | local | puts a commit into the batch's cluster checkout `$PIPELINE_ROOT/batches/<batch>` through a git bundle, and never pushes |
 | `gpu.sh [-t MIN] <batch> <sha> <kernel> <steps...>` | local | allocates one 5060 Ti (5 minutes by default) and runs `gpu_run.sh` there, retrying while the 3-job limit is reached |
@@ -241,8 +243,8 @@ or checkout change: each attempt is a file in the campaign folder `$PIPELINE_RES
   a Mann-Whitney p-value, the speedup with the intervals' bounds). Every job also prints `gpu state` lines (clocks,
   power, temperature, throttle reasons; idle and after each timed step). The guide's
   [How we measure](../../../docs/triton_pipeline/api-campaign.md#how-we-measure) is the methods note.
-- **Kernels.** `select` takes every open kernel without BLAS work in its NumPy reference (no OpenBLAS on the student
-  cluster) or sparse inputs (no probe or ncu support), plus the 14 done kernels, regenerated from scratch (their file
+- **Kernels.** `select` takes every open kernel (BLAS and sparse ones included since 2026-12-18), plus the 14 done
+  kernels, regenerated from scratch (their file
   is never in the prompt; laplacian's example is jacobi_2d). It orders them dwarf by dwarf in turn and writes
   `kernels.txt`; edit it before `run` to change the set. 105 kernels on 2026-12-06.
 - **Parallel.** Worker `k` measures in its own cluster checkout `<campaign>-w<k>` (three venvs, not one per kernel).

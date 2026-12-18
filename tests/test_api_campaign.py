@@ -166,7 +166,7 @@ def add_kernel(sc: pathlib.Path, dwarf: str, name: str, reference: str, manifest
 
 @pytest.fixture
 def repo(tmp_path: pathlib.Path) -> pathlib.Path:
-    """A scratch main checkout: four open kernels (two of them BLAS or sparse) and one with our Triton file."""
+    """A scratch main checkout: three open kernels and one with our Triton file."""
     main = tmp_path / "main"
     sc = main / SC
     write(main / api_smoke.AGENT, (ROOT / api_smoke.AGENT).read_text())
@@ -179,8 +179,6 @@ def repo(tmp_path: pathlib.Path) -> pathlib.Path:
     write(main / api_smoke.PILOT_FALLBACK, "# THE FALLBACK PILOT\n")
     for name in ("toy", "toy2", "toy3"):
         add_kernel(sc, "structured_grids", name, "out[:] = a + 1")
-    add_kernel(sc, "dense_linear_algebra", "mm", "out[:] = a @ a")
-    add_kernel(sc, "sparse_linear_algebra", "sp", "out[:] = a", manifest="layouts:\n  a: {offered: [csr]}\n")
     d = add_kernel(sc, "map_reduce", "ours", "out[:] = a * 2")
     write(d / "ours_triton.py", "# OUR HAND-GUIDED KERNEL\n")
     git(main, "init", "-q", "-b", "main")
@@ -212,7 +210,7 @@ def tools(tmp_path: pathlib.Path, state: pathlib.Path, monkeypatch: pytest.Monke
     write(
         d / "todo.sh",
         'if [ "${1:-}" = --done ]; then echo "map_reduce ours"; else\n'
-        "printf 'dense_linear_algebra mm\\nsparse_linear_algebra sp\\nstructured_grids toy\\n"
+        "printf 'structured_grids toy\\n"
         "structured_grids toy2\\nstructured_grids toy3\\n'; fi\n",
     )
     write(d / "bin" / "ssh", SSH, 0o755)
@@ -777,20 +775,18 @@ def campaign(repo: pathlib.Path, tools: pathlib.Path, tmp_path: pathlib.Path, *a
     return int(api_campaign.main([args[0], *common, *(extra if args[0] == "run" else []), *args[1:]]))
 
 
-def test_select_drops_blas_and_sparse_and_keeps_ours(
+def test_select_takes_every_kernel_and_ours(
     repo: pathlib.Path, tools: pathlib.Path, tmp_path: pathlib.Path
 ) -> None:
     assert campaign(repo, tools, tmp_path, "select") == 0
     folder = tmp_path / "results" / "api-campaign" / "c1"
     lines = (folder / "kernels.txt").read_text().splitlines()
-    assert lines == [
+    assert lines == [  # one kernel per dwarf in turn
         "map_reduce ours ours",
         "structured_grids toy open",
         "structured_grids toy2 open",
         "structured_grids toy3 open",
     ]
-    skipped = (folder / "skipped.txt").read_text()
-    assert "mm  # BLAS" in skipped and "sp  # sparse" in skipped
     assert campaign(repo, tools, tmp_path, "select") == 2  # never overwritten without --force
 
 

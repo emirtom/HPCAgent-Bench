@@ -70,7 +70,10 @@ one kernel takes 30 to 45 minutes.
    `grep -c '^CAMPAIGN_DATABASE_URL=.' keys.env`, not by reading the file.
 6. **Cluster tools.** From the repository root, run `bash helpers/scripts/triton_pipeline/deploy_tools.sh` once
    (again after pulling changes to the tools). It makes your folders under `PIPELINE_ROOT` (tools, ledger, ncu
-   reports, checkouts), installs uv there if it is missing, and copies the cluster-side scripts.
+   reports, checkouts), installs uv there if it is missing, and copies the cluster-side scripts. Then run
+   `bash helpers/scripts/triton_pipeline/build_libs.sh` once: it builds OpenBLAS and FFTW into your
+   `PIPELINE_ROOT/opt` in one GPU job (about 25 minutes), because the cluster has neither and BLAS and FFT kernels
+   cannot be validated without them. Everyone builds their own: scratch folders are private.
 7. **Check all three connections** (it prints no secret and changes nothing):
 
    ```bash
@@ -109,7 +112,7 @@ campaign's progress. Your results stay in `$PIPELINE_RESULTS/api-campaign/<campa
 ## Which kernels run, and in what order
 
 Nobody picks kernels by hand while a campaign runs. The owner's `select` builds the list once: every kernel the
-student cluster can run (no BLAS work, no sparse inputs), plus the 14 kernels that have our hand-guided file
+HPCAgent-Bench has (BLAS and sparse ones included since 2026-12-18), plus the 14 kernels that have our hand-guided file
 (regenerated from scratch for comparison), ordered dwarf by dwarf in turn so early results cover every dwarf. The
 owner can edit `kernels.txt` before the first `run --db`; that run copies the list and its order into the
 database. Each kernel's status there goes `pending` → `running` (with the runner's name, host and a heartbeat that
@@ -169,6 +172,7 @@ older columns.
 | `these tools build another prompt than campaign ...` | your checkout differs from the campaign's tools | `git checkout <commit it names>`, then rerun |
 | `campaign.json has X=..., this run ...` | you passed a setting flag | Drop the flag |
 | `preflight: ...` | the cluster tools are old or missing | Run `deploy_tools.sh`, then rerun |
+| `preflight: ... no OpenBLAS or FFTW ...` | the libraries are not built in your `PIPELINE_ROOT` | Run `build_libs.sh` once, then rerun |
 | `database upload failed, retried later` | Neon was unreachable for a moment | Nothing: the next upload catches up |
 | `database: no claim after several tries` | the database stayed unreachable | Check your connection, then rerun |
 | `pausing: 3 kernels in a row stopped on infrastructure errors` | ssh, the cluster or the API is down | Read the kernels' `commands.log`, fix the cause, then rerun |

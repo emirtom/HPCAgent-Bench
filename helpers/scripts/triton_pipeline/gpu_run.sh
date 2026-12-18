@@ -47,6 +47,14 @@ export OMP_STACKSIZE=512M OMP_THREAD_LIMIT=$(nproc)
 export HPCAGENT_BENCH_JUDGE_CPU_SLOTS_PER_NODE=1
 : "${PIPELINE_ROOT:?gpu_run.sh: PIPELINE_ROOT not set (gpu.sh passes it)}"
 export PATH=$PIPELINE_ROOT/bin:$PATH UV_CACHE_DIR=$PIPELINE_ROOT/.cache/uv
+# The nodes have neither OpenBLAS nor FFTW, which the harness's generated C references link through pkg-config
+# (hpcagent_bench/envs/libraries.yaml: openblas for BLAS and LAPACK, fftw3 and fftw3f for FFTs). Libraries built into
+# $PIPELINE_ROOT/opt/<name> are used when there (known-issues/no-openblas-student-cluster.md).
+for lib in "$PIPELINE_ROOT"/opt/*/lib; do
+  [ -d "$lib/pkgconfig" ] || continue
+  export PKG_CONFIG_PATH=$lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}
+  export LD_LIBRARY_PATH=$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+done
 cd "$CHECKOUT" || { echo "REVISION CHECK FAILED: no checkout $CHECKOUT"; exit 2; }
 
 # By the kernel's manifest, not its name: a renamed kernel keeps its old module_name (ls3df_fragment_patch_density
