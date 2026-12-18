@@ -260,20 +260,32 @@ class Server:
                 with server.lock:
                     server.requests.append(body)
                     text = server.replies.pop(0) if server.replies else GOOD
-                data = json.dumps(
-                    {
-                        "model": "served",
-                        "choices": [{"message": {"content": text}, "finish_reason": "stop"}],
-                        "usage": {
-                            "prompt_tokens": 100,
-                            "completion_tokens": 50,
-                            "completion_tokens_details": {"reasoning_tokens": 20},
-                            "prompt_tokens_details": {"cached_tokens": 60},
-                        },
-                    }
-                ).encode()
+                usage = {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 50,
+                    "completion_tokens_details": {"reasoning_tokens": 20},
+                    "prompt_tokens_details": {"cached_tokens": 60},
+                }
+                if body.get("stream"):  # server-sent events, as vLLM sends them: the text in two pieces, then usage
+                    half = len(text) // 2
+                    events = [
+                        {"model": "served", "choices": [{"delta": {"content": text[:half]}}]},
+                        {"model": "served", "choices": [{"delta": {"content": text[half:]}, "finish_reason": "stop"}]},
+                        {"model": "served", "choices": [], "usage": usage},
+                    ]
+                    data = "".join(f"data: {json.dumps(e)}\n\n" for e in events).encode() + b"data: [DONE]\n\n"
+                    content_type = "text/event-stream"
+                else:
+                    data = json.dumps(
+                        {
+                            "model": "served",
+                            "choices": [{"message": {"content": text}, "finish_reason": "stop"}],
+                            "usage": usage,
+                        }
+                    ).encode()
+                    content_type = "application/json"
                 self.send_response(200)
-                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
@@ -349,6 +361,7 @@ def test_five_iterations_keep_the_best_and_feed_every_analysis_forward(
         and "what the measurements above show" in third
         and "attempt 3 of" not in third
     )
+    assert all(r.get("stream") for r in llm.requests)  # the platform ends unstreamed requests after 301 s
     system = llm.requests[0]["messages"][0]["content"]
     assert "timed and profiled at preset L; the reported number is a fresh measurement at L" in system
     assert "At L most working sets" in system

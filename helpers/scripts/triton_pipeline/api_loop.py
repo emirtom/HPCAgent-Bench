@@ -955,6 +955,10 @@ class Runner:
                     max_tokens=self.cfg.max_tokens,
                     reasoning_effort=self.cfg.reasoning_effort,
                     tag=tag,
+                    # Streamed: since 2026-12-18 the Swiss AI platform ends a non-streamed request after 301 s with
+                    # a 504, and most replies take longer (decisions/2026-12-18-stream-llm-calls.md). The reply is
+                    # folded into the same Reply as before.
+                    stream=lambda _piece: None,
                 ),
             )
 
