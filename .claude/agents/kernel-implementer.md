@@ -162,9 +162,10 @@ Precision: every measurement uses `fp32-if-allowed` (float32 where the
 manifest allows fp32, else float64), as in the supervisor's protocol. The
 pipeline defaults to it and the ledger records the resolved dtype.
 
-Sparse-input kernels are not supported by `probe:`/`ncu:`; write a small
-kernel-specific probe outside the repo for those, or report the roofline as
-estimated with stated assumptions.
+Sparse inputs reach the kernel as the harness passes them: a scipy CSR
+matrix (upload its `indptr`, `indices` and `data` inside the call) or, for
+some kernels, the CSR arrays themselves. `probe:`/`ncu:` do the same, and
+`nnz` is a preset parameter for the FLOP formula.
 
 ## Per kernel
 

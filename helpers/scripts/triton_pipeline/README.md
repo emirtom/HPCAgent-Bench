@@ -360,5 +360,7 @@ once per process: the tables are made with `CREATE TABLE IF NOT EXISTS`, which l
 
 - The student cluster has no OpenBLAS, so kernels whose CPU reference calls `cblas_*` cannot be validated there yet.
   Batches take non-BLAS kernels until OpenBLAS is built on scratch.
-- `probe:` and `ncu:` do not support sparse inputs.
+- `probe:` and `ncu:` pass a sparse matrix (scipy, canonical CSR) to the kernel as it is, as the harness's Triton
+  framework does; the kernel uploads its buffers inside the timed call, as in the harness. `nnz` is among the
+  preset parameters for a `--flops` formula.
 - Each person has their own cluster folder and ledger; ledgers are not merged automatically.

@@ -8,7 +8,9 @@ Inputs come from ``Benchmark(kernel).get_data`` (the harness's initializer at th
 to the GPU. Three warm-up calls cover JIT compilation and autotuning; then either one call between
 cudaProfilerStart/Stop (``--ncu``, run under ``ncu --profile-from-start off``) or 20 timed calls (CUDA events).
 Every call restores the inputs from a pristine device copy OUTSIDE the timed bracket, so in-place and
-accumulating kernels see the same data each time.
+accumulating kernels see the same data each time. A sparse matrix (scipy, canonical CSR) is passed as it is, the way
+the harness's Triton framework passes it: the kernel uploads its buffers itself. It is copied on the host before each
+call, also outside the bracket.
 Prints ``RESULT {...}`` with the preset's parameters, so roofline.py can evaluate a FLOP formula over them.
 
 Runtime state check (tests/test_triton_module_state.py is the static one): the kernel module's globals are
@@ -25,6 +27,7 @@ import sys
 import types
 
 import numpy as np
+import scipy.sparse
 import torch
 
 from hpcagent_bench.categories import Preset
@@ -41,8 +44,6 @@ ns = ap.parse_args()
 
 bench = Benchmark(ns.kernel)
 spec = bench.spec
-if spec.sparse_layouts:
-    raise SystemExit(f"probe.py: {ns.kernel} has sparse inputs; write a kernel-specific probe instead")
 ns.dtype = kernel_datatype(ns.kernel, ns.dtype)  # fp32-if-allowed -> float32 or float64 from the manifest
 data = bench.get_data(Preset[ns.preset.upper()], ns.dtype)
 params = {k: v for k, v in data.items() if isinstance(v, (int, float, np.integer, np.floating)) and k != "datatype"}
@@ -89,6 +90,16 @@ def restore() -> None:
     for k, v in pristine.items():
         if isinstance(v, torch.Tensor):
             work[k].copy_(v)
+        elif scipy.sparse.issparse(v):
+            work[k] = v.copy()
+
+
+def nbytes(v: object) -> int:
+    if isinstance(v, torch.Tensor):
+        return v.numel() * v.element_size()
+    if scipy.sparse.issparse(v):
+        return sum(getattr(v, a).nbytes for a in ("data", "indices", "indptr", "row", "col", "offsets") if hasattr(v, a))
+    return 0
 
 
 def call() -> object:
@@ -107,7 +118,7 @@ row = {
     "preset": ns.preset,
     "dtype": ns.dtype,
     "params": {k: float(v) if isinstance(v, (float, np.floating)) else int(v) for k, v in params.items()},
-    "input_bytes": int(sum(v.numel() * v.element_size() for v in pristine.values() if isinstance(v, torch.Tensor))),
+    "input_bytes": int(sum(nbytes(v) for v in pristine.values())),
 }
 if ns.ncu:
     restore()

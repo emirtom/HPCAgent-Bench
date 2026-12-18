@@ -25,7 +25,7 @@ Who works on which kernels: one file per batch in [claims/](claims/README.md). `
 1. Re-measure the 14 done kernels on 1.0.5 (S, M, ncu) so later batches compare against 1.0.5 numbers.
 2. Batch sg2, non-BLAS structured grids: vadv, stencil_3d, hotspot, hotspot_3d, max_filter, srad.
 3. Build OpenBLAS on the student cluster ([known-issues/no-openblas-student-cluster.md](known-issues/no-openblas-student-cluster.md)). About 65 pool kernels need BLAS and wait for it.
-4. `probe.py`/ncu support for sparse inputs, before the sparse kernels.
+4. ~~`probe.py`/ncu support for sparse inputs~~: done 2026-12-18 (scipy CSR passed through as the harness does).
 5. Euler Numba baseline at L (`euler_cpu_baseline.sbatch`) once Euler's Slurm works; adapt
    `examples/sc_triton/gpu_triton.sbatch` to the student cluster for the GPU side of the L report.
 6. Record the host (and the bench version) in every ledger row ([known-issues/preset-s-noise-no-host-in-ledger.md](known-issues/preset-s-noise-no-host-in-ledger.md)).
