@@ -64,7 +64,9 @@ Since 2026-12-03 ([decisions/2026-12-03-experiment-best-of-10-vs-pipeline.md](de
   `ds-low-full` (tagged v1, Justus's prompt of 7d1e0973f, DeepSeek V4.1 Flash at low effort, 10 iterations, all 150
   kernels done 2026-12-10): 140 kernels validated at least once, 130 have a report, 12 of the 13 comparable kernels
   beat our file by non-overlapping intervals at L (our files were tuned at M). `ds-flash-1` (v1, 5 iterations) was
-  abandoned at 48 kernels; `effort-high-a` was stopped and its kernels released. Running: campaign `ds-low-v4` (v4) on 145 kernels
+  abandoned at 48 kernels; `effort-high-a` was stopped and its kernels released. `ds-low-v4` finished its 145 kernels
+  (141 validated at least once) and was extended on 2026-12-18 to the 29 kernels no campaign had (174 in all; see its
+  decision). Campaign `ds-low-v4` (v4) on its first 145 kernels
   (all of ds-low-full's except the 5 that correct code cannot pass at L,
   [known-issues/campaign-l-validation-unreachable.md](known-issues/campaign-l-validation-unreachable.md);
   compared with ds-low-full only, not with our hand-guided files, which came from the older pipeline), with

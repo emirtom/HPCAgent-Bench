@@ -6,7 +6,13 @@ Runs as `ds-low-v4` (version v4, prompt hash `3d06b7401e3b`), with `ds-low-v3b`'
 the five that correct code cannot pass at L (kmeans, fft_3d, adi, fv3_xppm, fv3_dycore; `known-issues/campaign-l-
 validation-unreachable.md`): 19 kernels, extended the same day to all of `ds-low-full`'s kernels except those five
 (145; the 126 added are queued after the first 19, in `ds-low-full`'s order), because the comparison that matters is
-with `ds-low-full` as a whole: our hand-guided files came from the older pipeline and are no longer compared. `ds-
+with `ds-low-full` as a whole: our hand-guided files came from the older pipeline and are no longer compared.
+Extended again on 2026-12-18, after its 145 finished (141 validated at least once), to the 29 scientific kernels no
+campaign had: 13 with sparse inputs (probe.py passes them now), 12 whose reference needs BLAS, LAPACK or FFTW (built
+on scratch, `known-issues/no-openblas-student-cluster.md`) and 4 the pool never listed
+(`known-issues/kernels-named-unlike-folder.md`); queued after the 145, one dwarf in turn, with the same settings and
+prompt hash. Why: every passable kernel (174 of 179) should have a result from one setting. They have no
+`ds-low-full` counterpart, so the v1-vs-v4 comparison stays on the 145. `ds-
 low-v3b` is abandoned in its favour: its run was stopped with 3 kernels done (kmeans, nbody, fft_3d), 3 skipped and
 18 marked `abandoned` in the database, so nobody continues it; its rows stay. Side A uses v4's attempt-1 prompt.
 Who: Emre. Changes against v3b:
