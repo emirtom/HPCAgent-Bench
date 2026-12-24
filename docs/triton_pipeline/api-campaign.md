@@ -269,5 +269,10 @@ is the best of `--iterations` samples
 ([decisions/2026-12-14-independent-attempts.md](decisions/2026-12-14-independent-attempts.md)). It is recorded like the
 other settings. Join such a campaign only from tools that have the flag: older ones ignore it.
 
+**Ablations.** `--no-profile` hides the roofline and the ncu digest from later attempts, `--no-knowledge` leaves the
+knowledge base out of the system message, and `--errors-only` shows later attempts code and errors but no time, profile or
+ranking. Everything is still measured and recorded
+([decisions/2026-12-24-ablations.md](decisions/2026-12-24-ablations.md)). `ablations.sh` runs the five campaigns.
+
 To give someone access, share the connection string privately (never in the repository or a chat
 log), or add them to the Neon project `hpcagent-api-campaign` and let them copy it from the console.

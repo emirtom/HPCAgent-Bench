@@ -54,7 +54,7 @@ import signal
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 # Sibling tools: this folder is on sys.path when they run as scripts (tests load them into sys.modules).
@@ -83,6 +83,9 @@ SETTINGS = (
     "report",
     "version",
     "independent",
+    "no_profile",
+    "no_knowledge",
+    "errors_only",
 )
 SUMMARY_COLUMNS = (
     "dwarf",
@@ -251,7 +254,10 @@ def read_kernels(folder: pathlib.Path) -> list[str]:
     return [line.split()[1] for line in path.read_text().splitlines() if line.strip() and not line.startswith("#")]
 
 
-def prompt_hash() -> str:
+def prompt_hash(known: Mapping[str, Any] | None = None) -> str:
+    """The hash of the prompt's texts and, for an ablation (``known``: the campaign's settings), what it leaves out.
+    Without an ablation it is the full pipeline's hash. Tools from before the ablation flags never reproduce an
+    ablation's hash, so they refuse to run one instead of running the full pipeline under its name."""
     text = "".join(
         (api_smoke.SYSTEM, api_smoke.USER, api_loop.FORMAT, api_loop.FIRST, api_loop.LATER, api_loop.ANALYSIS)
         + tuple(pattern + text for pattern, text in api_loop.RULE_EDITS)
@@ -267,6 +273,9 @@ def prompt_hash() -> str:
         + tuple(h + t for h, t in api_loop.AUTHORING_EDITS)
         + (api_loop.TASK_PRECISION,)
     )
+    if (known or {}).get("errors_only"):
+        text += api_loop.ERRORS_ANALYSIS + api_loop.ERRORS_LATER
+    text += "".join(f"\n{key}" for key in ("no_profile", "no_knowledge", "errors_only") if (known or {}).get(key))
     return hashlib.sha256(text.encode()).hexdigest()[:12]
 
 
@@ -297,6 +306,9 @@ def settings_rest(args: argparse.Namespace) -> dict[str, Any]:
         "report": args.report,
         "version": args.version,
         "independent": args.independent,
+        "no_profile": args.no_profile,
+        "no_knowledge": args.no_knowledge,
+        "errors_only": args.errors_only,
     }
 
 
@@ -380,6 +392,9 @@ SETTING_FLAGS = (
     "report",
     "version",
     "independent",
+    "no_profile",
+    "no_knowledge",
+    "errors_only",
 )
 
 
@@ -413,6 +428,11 @@ def cmd_run(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path, f
     if not (args.model or os.environ.get("PIPELINE_AGENT_MODEL")):
         print("name a model: --model or PIPELINE_AGENT_MODEL (`llm_api.py models` lists them)", file=sys.stderr)
         return 2
+    if sum(map(bool, (args.independent, args.no_profile, args.errors_only))) > 1:
+        print(
+            "--independent, --errors-only and --no-profile each set what later attempts see: name one", file=sys.stderr
+        )
+        return 2
     wanted = settings(args, repo, known["base"] if known else None)
     if known is not None:
         diff = {k: (known.get(k), wanted[k]) for k in SETTINGS if known.get(k) != wanted[k]}
@@ -429,13 +449,13 @@ def cmd_run(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path, f
         wanted.update(
             campaign=args.campaign,
             created=api_loop.now(),
-            prompt_hash=prompt_hash(),
+            prompt_hash=prompt_hash(wanted),
             tools_sha=tools_sha.stdout.strip(),
             seed_policy="sha256(kernel:iteration:retry) % 2**31",
         )
-    if db is not None and wanted.get("prompt_hash") != prompt_hash():
+    if db is not None and wanted.get("prompt_hash") != prompt_hash(wanted):
         print(
-            f"these tools build another prompt than campaign {args.campaign}'s (prompt hash {prompt_hash()}, the "
+            f"these tools build another prompt than campaign {args.campaign}'s (prompt hash {prompt_hash(wanted)}, the "
             f"campaign's {wanted.get('prompt_hash')}): run from its tools commit {wanted.get('tools_sha', '?')[:12]}",
             file=sys.stderr,
         )
@@ -466,6 +486,9 @@ def cmd_run(args: argparse.Namespace, repo: pathlib.Path, tools: pathlib.Path, f
         target=wanted.get("target", api_loop.TARGET),
         report=wanted.get("report", api_loop.REPORT),
         independent=bool(wanted.get("independent")),
+        no_profile=bool(wanted.get("no_profile")),
+        no_knowledge=bool(wanted.get("no_knowledge")),
+        errors_only=bool(wanted.get("errors_only")),
         retry_wait_s=args.retry_wait,
         runner=campaign_db.runner_label(),
         tools_sha=head.stdout.strip(),
@@ -950,6 +973,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         const=True,  # unset stays None: the campaign's recorded value, and campaigns from before the flag still resume
         help="every attempt gets attempt 1's prompt and no feedback, so a kernel's result is the best of --iterations "
         "independent samples (default: the campaign's, else attempts see the earlier ones)",
+    )
+    p.add_argument(
+        "--no-profile",
+        action="store_const",
+        const=True,
+        help="ablation: later attempts see the earlier code, errors and times, but no roofline and no Nsight Compute "
+        "digest, which are still recorded (default: the campaign's, else both are shown)",
+    )
+    p.add_argument(
+        "--errors-only",
+        action="store_const",
+        const=True,
+        help="ablation: later attempts see the latest validated code, the errors and the outcomes, but no time, no "
+        "profile and not which attempt was the fastest; all are still recorded (default: the campaign's, else off)",
+    )
+    p.add_argument(
+        "--no-knowledge",
+        action="store_const",
+        const=True,
+        help="ablation: leave the knowledge base out of the system message (default: the campaign's, else it is in)",
     )
     p.add_argument(
         "--max-kernels",

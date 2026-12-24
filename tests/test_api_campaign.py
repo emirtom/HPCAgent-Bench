@@ -417,6 +417,55 @@ def test_independent_attempts_all_get_the_first_prompt_and_the_best_is_kept(
     assert "Attempts are independent" in (tmp_path / "res/toy/log.md").read_text()
 
 
+def test_ablations_leave_one_part_out_of_the_prompt_and_still_record_it(
+    repo: pathlib.Path, tools: pathlib.Path, state: pathlib.Path, llm: Server, tmp_path: pathlib.Path
+) -> None:
+    def prompts(name: str, **ablation: bool) -> list[list[dict[str, str]]]:
+        plan(state, toy=["ok 2.0", "ok 1.0", "val", "ok 1.1"])
+        before = len(llm.requests)
+        cfg = config(repo, tools, tmp_path, iterations=3, **ablation)
+        run(api_loop.dataclasses.replace(cfg, campaign=name, results=tmp_path / name))
+        return [r["messages"] for r in llm.requests[before:]]
+
+    full, times, bare = prompts("full"), prompts("times", no_profile=True), prompts("bare", no_knowledge=True)
+    assert times[0] == full[0]  # attempt 1 has no feedback to leave out
+    for a, b in zip(full[1:], times[1:], strict=True):
+        start, end = "Hardware roofline at L", "Its code:"
+        text = a[1]["content"]
+        assert text.count(start) == 1 and "Nsight Compute digest" in text
+        assert b[1]["content"] == text[: text.index(start)] + text[text.index(end, text.index(start)) :]
+        assert b[0] == a[0]
+    for a, b in zip(full, bare, strict=True):
+        assert a[0]["content"] == b[0]["content"] + "\n\n" + api_loop.KNOWLEDGE and a[1] == b[1]
+    record = json.loads((tmp_path / "times/toy/iter1/result.json").read_text())
+    assert record["roofline"] and record["digest"]
+    assert "leaves out the roofline" in (tmp_path / "times/toy/log.md").read_text()
+    assert "leaves out the knowledge base" in (tmp_path / "bare/toy/log.md").read_text()
+
+
+def test_errors_only_shows_no_time_and_no_ranking() -> None:
+    def attempt(i: int, outcome: str, ms: float | None, error: str = "") -> dict[str, Any]:
+        medians = {"S": 7.125, "L": ms}
+        code = "".join(f"line{n} = {n}\n" for n in range(30)) + f"version = {i}\n"
+        extra = {"roofline": "ROOF", "digest": "DIGEST", "hypothesis": f"idea {i}"}
+        return {"iteration": i, "outcome": outcome, "medians": medians, "code": code, "error": error, **extra}
+
+    kernel = api_loop.Kernel("toy", "map_reduce", "toy", "toy_triton.py", False)
+    log = "x: numeric mismatch: 3 of 9 elements, max rel error 1.0e+00\nTriton - default - median: 7.125ms\n"
+    done = [attempt(1, "ok", 3.5), attempt(2, "ok", 9.25), attempt(3, "validation_failed", None, log)]
+    base = [{"role": "system", "content": api_smoke.system_message(ROOT)}, {"role": "user", "content": "TASK"}]
+    text = api_loop.build_messages(base, kernel, done, 10, errors_only=True)[1]["content"]
+    for hidden in ("3.5", "9.25", "7.125", "median:", "ROOF", "DIGEST", "best", "slower"):
+        assert hidden not in text, hidden
+    assert "### Latest validated attempt: 2" in text and "version = 2" in text  # the latest, not the fastest
+    assert "numeric mismatch: 3 of 9" in text and "validated -> this attempt" in text and "+version = 3" in text
+    assert text.count("| idea ") == 3
+    first = api_loop.build_messages(base, kernel, [], 10, errors_only=True)
+    assert first == api_loop.build_messages(base, kernel, [], 10)
+    text = api_loop.build_messages(base, kernel, done[:2], 10, errors_only=True)[1]["content"]
+    assert "### Latest attempt" not in text and "version = 2" in text and "version = 1" not in text
+
+
 def test_a_static_failure_gets_one_free_retry(
     repo: pathlib.Path, tools: pathlib.Path, state: pathlib.Path, llm: Server, tmp_path: pathlib.Path
 ) -> None:
@@ -1139,7 +1188,7 @@ def test_two_people_share_one_campaign_through_the_database_and_run_each_kernel_
     assert api_campaign.read_kernels(folder) == ["ours", "toy", "toy2", "toy3"]  # taken from the database
     assert (folder / "toy2" / "summary.json").exists() and not (folder / "toy").exists()
     assert shared["kernels"]["toy2"]["status"] == "done" and shared["iterations"][("toy2", 1)]["runner"] == "bo"
-    monkeypatch.setattr(api_campaign, "prompt_hash", lambda: "another")
+    monkeypatch.setattr(api_campaign, "prompt_hash", lambda *_: "another")
     assert campaign(repo, tools, tmp_path, "run", "--db", "--iterations", "1", *base) == 2
 
 
@@ -1262,6 +1311,29 @@ def test_a_campaign_keeps_its_independent_mode_and_older_records_resume(
     assert campaign(repo, tools, tmp_path, *one, "--independent") == 2
     assert campaign(repo, tools, tmp_path, *one) == 3
     assert "Your earlier attempts" not in llm.user(4) and "Your earlier attempts" in llm.user(5)
+
+
+def test_a_campaign_keeps_its_ablation_and_other_tools_refuse_it(
+    repo: pathlib.Path,
+    tools: pathlib.Path,
+    state: pathlib.Path,
+    llm: Server,
+    tmp_path: pathlib.Path,
+    shared: dict[str, Any],
+) -> None:
+    hashes = {api_campaign.prompt_hash({k: True}) for k in ("no_profile", "no_knowledge", "errors_only", "independent")}
+    assert len(hashes) == 4 and api_campaign.prompt_hash() == api_campaign.prompt_hash({"independent": True})
+    assert campaign(repo, tools, tmp_path, "select") == 0
+    one = ["run", "--db", "--max-kernels", "1"]
+    assert campaign(repo, tools, tmp_path, *one, "--independent", "--no-profile", "--model", "m/x") == 2
+    assert campaign(repo, tools, tmp_path, *one, "--errors-only", "--no-profile", "--model", "m/x") == 2
+    assert campaign(repo, tools, tmp_path, *one, "--no-knowledge", "--iterations", "1", "--model", "m/x") == 3
+    recorded = shared["campaigns"]["c1"]
+    assert recorded["no_knowledge"] is True and recorded["prompt_hash"] != api_campaign.prompt_hash()
+    assert campaign(repo, tools, tmp_path, *one) == 3  # resumed without the flag: still without the knowledge base
+    assert len(llm.requests) == 2
+    assert not any(api_loop.KNOWLEDGE in r["messages"][0]["content"] for r in llm.requests)
+    assert campaign(repo, tools, tmp_path, *one, "--no-profile") == 2  # a campaign keeps one setting
 
 
 def test_finishing_completes_the_kernels_in_hand_and_takes_no_new_one(

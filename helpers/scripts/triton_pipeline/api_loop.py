@@ -102,6 +102,25 @@ and the history of all attempts.
 {history}
 """
 
+#: The errors-only ablation's versions of ANALYSIS and LATER: no times, and no kernel called the best, because that
+#: alone would rank the attempts by time. The latest validated attempt takes its place.
+ERRORS_ANALYSIS = """## Your earlier attempts and their errors
+
+Below are your most recent attempt that validated, your latest attempt if it did not validate, and the history of \
+all attempts.
+
+{best}
+{latest}
+### History
+
+| attempt | outcome | what failed | hypothesis |
+|---|---|---|---|
+{history}
+"""
+ERRORS_LATER = GOAL + " In the paragraph, say what the results above show and what you change."
+#: The harness log's timing line, which also a failed attempt's error text can hold.
+MEDIAN_LINE = re.compile(r"^.*\bTriton - \w+ - median\b.*\n?", re.M)
+
 #: The latest attempt's code when a best exists, as a diff against the best (shown in full when the diff is longer).
 LATEST_DIFF = "Its change against the best kernel (unified diff, best -> this attempt):\n\n```diff\n{diff}```\n\n"
 LATEST_SAME = "Its code is identical to the best kernel's.\n\n"
@@ -165,6 +184,12 @@ class Config:
     report: str = REPORT
     #: The independent arm: every attempt gets attempt 1's prompt and sees no earlier attempt (best of N samples).
     independent: bool = False
+    #: Ablations (decisions/2026-12-24-ablations.md): leave the roofline and the Nsight Compute digest, or the knowledge
+    #: base, out of the prompt. Both are still measured and recorded; nothing else in the prompt changes.
+    no_profile: bool = False
+    no_knowledge: bool = False
+    #: Ablation: later attempts see code, errors and outcomes, but no time, profile or ranking (ERRORS_ANALYSIS).
+    errors_only: bool = False
     infra_retries: int = 3
     retry_wait_s: float = 60.0
     tree: pathlib.Path | None = None  # an export of ``base`` for the prompt's files; api_campaign.py makes it
@@ -609,13 +634,14 @@ def offender_note(error: str, manifest: str) -> str:
     )
 
 
-def code_diff(best: str, latest: str) -> str:
-    """LATEST_DIFF for ``latest`` against ``best`` (or LATEST_SAME); '' when the diff is longer than the code."""
-    lines = list(difflib.unified_diff(best.splitlines(True), latest.splitlines(True), "best", "this attempt", n=3))
+def code_diff(best: str, latest: str, name: str = "best") -> str:
+    """LATEST_DIFF for ``latest`` against ``best`` (or LATEST_SAME); '' when the diff is longer than the code.
+    ``name`` is what the text calls the kernel compared with."""
+    lines = list(difflib.unified_diff(best.splitlines(True), latest.splitlines(True), name, "this attempt", n=3))
     if not lines:
-        return LATEST_SAME
+        return LATEST_SAME.replace("best", name)
     diff = "".join(line if line.endswith("\n") else line + "\n" for line in lines)
-    return LATEST_DIFF.format(diff=diff) if len(diff) < len(latest) else ""
+    return LATEST_DIFF.replace("best", name).format(diff=diff) if len(diff) < len(latest) else ""
 
 
 MISMATCH = re.compile(r"(\w+): (?:numeric|integer) mismatch: (\d+) of (\d+) elements, max rel error ([\d.e+-]+)")
@@ -718,15 +744,15 @@ RULE_EDITS = (
 )
 
 
-def campaign_system(system: str, target: str, report: str) -> str:
-    """The system message with RULE_EDITS applied for this campaign's sizes."""
+def campaign_system(system: str, target: str, report: str, *, no_knowledge: bool = False) -> str:
+    """The system message with RULE_EDITS applied for this campaign's sizes, then the knowledge base."""
     sizes = target if target == report else f"{target} and {report}"
     for pattern, text in RULE_EDITS:
         new, hits = re.subn(pattern, text.format(target=target, report=report, sizes=sizes), system, flags=re.S)
         if hits != 1:
             raise ValueError(f"the rules no longer contain /{pattern}/: update api_loop.RULE_EDITS")
         system = new
-    return system + "\n\n" + KNOWLEDGE
+    return system if no_knowledge else system + "\n\n" + KNOWLEDGE
 
 
 #: The user message's order (part of the prompt hash): see campaign_prompt.
@@ -819,6 +845,36 @@ def campaign_prompt(tree: pathlib.Path, kernel: str) -> list[dict[str, str]]:
     ]
 
 
+def errors_analysis(done: list[dict[str, Any]]) -> str:
+    """ERRORS_ANALYSIS for the attempts so far: code, errors and outcomes, without any time or ranking."""
+    passed = next((r for r in reversed(done) if r["outcome"] == "ok"), None)
+    latest = done[-1]
+    shown = "### Latest validated attempt\n\nNo attempt has validated yet.\n"
+    if passed is not None:
+        shown = (
+            f"### Latest validated attempt: {passed['iteration']}\n\n"
+            f"Its hypothesis: {passed.get('hypothesis') or '(none)'}\n\nIts code:\n\n```python\n{passed['code']}```\n"
+        )
+    text = ""
+    if passed is not latest:
+        text = (
+            f"### Latest attempt: {latest['iteration']}, outcome {latest['outcome']}\n\n"
+            f"Its hypothesis: {latest.get('hypothesis') or '(none)'}\n\n"
+        )
+        if error := MEDIAN_LINE.sub("", str(latest.get("error") or "")).strip():
+            text += f"What went wrong:\n\n```text\n{error}\n```\n\n" + (latest.get("offender") or "")
+    text += repeat_note(done, passed)
+    if passed is not latest and latest.get("code"):
+        diff = code_diff(passed["code"], latest["code"], "validated") if passed is not None else ""
+        text += diff or f"Its code:\n\n```python\n{latest['code']}```\n\n"
+    history = [
+        f"| {r['iteration']} | {r['outcome']} | {(failure_of(r) or '').replace('|', '/')} | "
+        f"{(r.get('hypothesis') or '').replace('|', '/')[:200]} |"
+        for r in done
+    ]
+    return ERRORS_ANALYSIS.format(best=shown, latest=text, history="\n".join(history))
+
+
 def build_messages(
     base: list[dict[str, str]],
     kernel: Kernel,
@@ -826,24 +882,35 @@ def build_messages(
     total: int,
     target: str = TARGET,
     report: str = REPORT,
+    *,
+    no_profile: bool = False,
+    no_knowledge: bool = False,
+    errors_only: bool = False,
 ) -> list[dict[str, str]]:
-    """api_smoke's prompt, plus the analysis of every earlier iteration and the reply format."""
+    """api_smoke's prompt, plus the analysis of every earlier iteration and the reply format. ``no_profile`` leaves
+    the best kernel's roofline and digest out, ``no_knowledge`` the knowledge base; ``errors_only`` builds the analysis
+    with errors_analysis."""
     attempt = len(done) + 1
     user = base[1]["content"]
-    if done:
+    if done and errors_only:
+        user += "\n\n" + errors_analysis(done)
+    elif done:
         ok = [r for r in done if r["outcome"] == "ok"]
         best = min(ok, key=lambda r: r["medians"][target]) if ok else None
         latest = done[-1]
         best_text = "### Best so far\n\nNo attempt has validated yet.\n"
         if best is not None:
-            best_text = (
-                f"### Best so far: attempt {best['iteration']}\n\n"
-                f"Harness medians: S {fmt_ms(best['medians'].get('S'))} ms (S is mostly launch overhead and noisy), "
-                f"{target} {fmt_ms(best['medians'].get(target))} ms.\n\n"
+            profile = (
                 f"Hardware roofline at {target} (measured for this version; % of roof = the highest utilization):\n\n"
                 f"{best.get('roofline') or '(not available)'}\n\n"
                 f"Nsight Compute digest at {target} (occupancy limiter, stall reasons, ncu rules with estimated speedups, hot "
                 f"source lines):\n\n```text\n{best.get('digest') or '(not available)'}\n```\n\n"
+            )
+            best_text = (
+                f"### Best so far: attempt {best['iteration']}\n\n"
+                f"Harness medians: S {fmt_ms(best['medians'].get('S'))} ms (S is mostly launch overhead and noisy), "
+                f"{target} {fmt_ms(best['medians'].get(target))} ms.\n\n"
+                f"{'' if no_profile else profile}"
                 f"Its code:\n\n```python\n{best['code']}```\n"
             )
         latest_text = ""
@@ -880,9 +947,9 @@ def build_messages(
             latest=latest_text,
             history="\n".join(history),
         )
-    what = (LATER if done else FIRST).format(target=target)
+    what = ((ERRORS_LATER if errors_only else LATER) if done else FIRST).format(target=target)
     user += "\n\n" + FORMAT.format(what=what, module=kernel.module)
-    system = campaign_system(base[0]["content"], target, report)
+    system = campaign_system(base[0]["content"], target, report, no_knowledge=no_knowledge)
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
@@ -1095,7 +1162,17 @@ class Runner:
         it = self.dir / f"iter{i}"
         it.mkdir(parents=True, exist_ok=True)
         shown = [] if self.cfg.independent else done
-        messages = build_messages(base, self.kernel, shown, self.cfg.iterations, self.cfg.target, self.cfg.report)
+        messages = build_messages(
+            base,
+            self.kernel,
+            shown,
+            self.cfg.iterations,
+            self.cfg.target,
+            self.cfg.report,
+            no_profile=self.cfg.no_profile,
+            no_knowledge=self.cfg.no_knowledge,
+            errors_only=self.cfg.errors_only,
+        )
         record: dict[str, Any] = {"iteration": i, "kernel": self.kernel.name, "started": now(), "calls": []}
         record.update({k: v for k, v in (("runner", self.cfg.runner), ("tools_sha", self.cfg.tools_sha)) if v})
         wall = time.monotonic()
@@ -1322,9 +1399,10 @@ def write_log(
         f"Model `{cfg.get('model')}`, effort `{cfg.get('reasoning_effort')}`, max tokens {cfg.get('max_tokens')}, "
         f"temperature {cfg.get('temperature')}. Base `{str(cfg.get('base'))[:12]}`. Iterations timed at {t}, reported "
         f"at {cfg.get('report', REPORT)}."
-        + (
-            " Attempts are independent: each got attempt 1's prompt and saw no other." if cfg.get("independent") else ""
-        ),
+        + (" Attempts are independent: each got attempt 1's prompt and saw no other." if cfg.get("independent") else "")
+        + (" The prompt leaves out the roofline and the ncu digest." if cfg.get("no_profile") else "")
+        + (" The prompt shows code and errors, no times and no profile." if cfg.get("errors_only") else "")
+        + (" The prompt leaves out the knowledge base." if cfg.get("no_knowledge") else ""),
         "",
         "## Iterations",
         "",

@@ -205,6 +205,9 @@ SHARED_SETTINGS = (
     "prompt_hash",
     "version",
     "independent",
+    "no_profile",
+    "no_knowledge",
+    "errors_only",
 )
 
 HOST_LINE = re.compile(r"^host: (\S+)\s+gpu: ([^,]+)", re.M)
